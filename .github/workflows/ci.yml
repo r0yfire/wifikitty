@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust:
+    name: Rust (fmt, clippy, test, ARMv6 check)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: arm-unknown-linux-gnueabihf
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo fmt
+        run: cargo fmt --check
+      - name: cargo clippy
+        run: cargo clippy --all-targets -- -D warnings
+      - name: cargo test (host-testable engine + sim harness)
+        run: cargo test
+      - name: ARMv6 cross-compile check (Pi Zero W target)
+        run: cargo check --target arm-unknown-linux-gnueabihf
+
+  python:
+    name: Python (ruff, mypy, pytest, codegen freshness)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install tooling
+        run: pip install ruff mypy pytest
+      - name: ruff
+        run: ruff check plugins tools
+      - name: mypy
+        run: mypy
+      - name: pytest (SDK + plugin host)
+        run: pytest
+      - name: codegen freshness (generated artifacts must be committed)
+        run: python tools/codegen.py --check

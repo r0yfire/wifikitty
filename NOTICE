@@ -1,0 +1,31 @@
+wifikitty — Notice
+==================
+
+This project builds upon prior art. The following repositories were cloned
+(shallow) into `references/` as design-study material. They are **not** part
+of the distributed wifikitty tree (gitignored). Licenses verified from each
+repo's LICENSE file on 2026-12-30:
+
+| Repository | Upstream | License |
+| --- | --- | --- |
+| Bjorn | https://github.com/infinition/Bjorn | MIT (c) 2024 infinition |
+| Ragnar | https://github.com/PierreGode/Ragnar | MIT-based; derivative of Bjorn, dual copyright notices |
+| cyd_loki | https://github.com/brainphreak/cyd_loki | MIT (c) 2026 brAinphreAk |
+| pwnagotchi | https://github.com/jayofelony/pwnagotchi | GPL-3.0 |
+| pwnagotchi_plugins | https://github.com/AlienMajik/pwnagotchi_plugins | MIT (c) 2024 AlienMajik |
+| pwn-companion | https://github.com/wsvdmeer/pwn-companion | GPL-3.0 |
+| pwnagotchi-zero | https://github.com/dotberg/pwnagotchi-zero | MIT (c) 2026 dotberg |
+| NeuroVulture | https://github.com/ankurCES/NeuroVulture | **No LICENSE file** — treat as all-rights-reserved until clarified |
+| kestrel | https://github.com/aluminum-ice/kestrel | GPL-3.0 |
+| FlipperAgent | https://github.com/jonastbrg/FlipperAgent | MIT (c) 2026 FlipperAgent Contributors |
+| Sablina-Tamagotchi-ESP32 | https://github.com/MaliosDark/Sablina-Tamagotchi-ESP32 | GPL-2.0 |
+| wifi-sapper | https://github.com/Isonimus/wifi-sapper | MIT (c) 2026 WiFi Sapper |
+| triclops | https://github.com/morepriyam/triclops | MIT (c) 2026 morepriyam |
+| pwnhyve | https://github.com/HonestLocksmith/pwnhyve | MIT (c) 2023 otter |
+
+Implication for wifikitty's own license (to be settled in PROJECT_PLAN.md):
+code *derived from* the GPL-3.0 works (pwnagotchi, kestrel, pwn-companion) or
+the GPL-2.0 work (Sablina) would force a GPL-compatible license, while
+clean-room re-implementation of ideas (pet layer, orchestrator patterns,
+attack playbooks) avoids contamination. Ideas and protocol behavior are not
+copyrightable; copied code is.

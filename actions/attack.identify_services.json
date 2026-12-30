@@ -1,0 +1,13 @@
+{
+  "id": "attack.identify_services",
+  "version": "0.1.0",
+  "description": "Post-join service identification: ARP-table host discovery + port scan + service probe on the joined network (Bjorn/loki pattern).",
+  "params": [
+    { "name": "host", "type": "string", "required": true, "description": "Target host (IP or mDNS name)" }
+  ],
+  "returns": ["open_ports", "services"],
+  "risk_tier": "low",
+  "arm_required": "join_attack",
+  "scope_class": "host",
+  "timeout_s": 60
+}

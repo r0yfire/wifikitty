@@ -1,0 +1,179 @@
+{
+  "schema_version": "0",
+  "actions": [
+    {
+      "id": "attack.bruteforce_ssh",
+      "version": "0.1.0",
+      "description": "SSH credential brute force with rate-limited attempts and watchdog timeout (Ragnar _execute_with_timeout pattern). Gated child of attack.identify_services.",
+      "params": [
+        {
+          "name": "host",
+          "type": "string",
+          "required": true,
+          "min": null,
+          "max": null,
+          "enum_values": [],
+          "description": "Target host"
+        },
+        {
+          "name": "port",
+          "type": "int",
+          "required": true,
+          "min": 1,
+          "max": 65535,
+          "enum_values": [],
+          "description": "SSH port"
+        },
+        {
+          "name": "wordlist",
+          "type": "enum",
+          "required": true,
+          "min": null,
+          "max": null,
+          "enum_values": [
+            "small",
+            "medium"
+          ],
+          "description": "Curated wordlist size (Zero W resource ceiling, ADR-0009)"
+        }
+      ],
+      "returns": [
+        "cracked",
+        "credential"
+      ],
+      "risk_tier": "high",
+      "arm_required": "join_attack",
+      "scope_class": "host",
+      "parent": "attack.identify_services",
+      "timeout_s": 300
+    },
+    {
+      "id": "attack.exfil_file",
+      "version": "0.1.0",
+      "description": "Copy a discovered file to the loot taxonomy (data/output/data_stolen). Gated child of attack.bruteforce_ssh; requires the exfil arm (default-off).",
+      "params": [
+        {
+          "name": "path",
+          "type": "string",
+          "required": true,
+          "min": null,
+          "max": null,
+          "enum_values": [],
+          "description": "Remote file path"
+        },
+        {
+          "name": "max_bytes",
+          "type": "int",
+          "required": true,
+          "min": 1,
+          "max": 10485760,
+          "enum_values": [],
+          "description": "Size cap (10 MiB)"
+        }
+      ],
+      "returns": [
+        "loot_path",
+        "bytes"
+      ],
+      "risk_tier": "high",
+      "arm_required": "exfil",
+      "scope_class": "file",
+      "parent": "attack.bruteforce_ssh",
+      "timeout_s": 120
+    },
+    {
+      "id": "attack.identify_services",
+      "version": "0.1.0",
+      "description": "Post-join service identification: ARP-table host discovery + port scan + service probe on the joined network (Bjorn/loki pattern).",
+      "params": [
+        {
+          "name": "host",
+          "type": "string",
+          "required": true,
+          "min": null,
+          "max": null,
+          "enum_values": [],
+          "description": "Target host (IP or mDNS name)"
+        }
+      ],
+      "returns": [
+        "open_ports",
+        "services"
+      ],
+      "risk_tier": "low",
+      "arm_required": "join_attack",
+      "scope_class": "host",
+      "parent": null,
+      "timeout_s": 60
+    },
+    {
+      "id": "capture.deauth_csa",
+      "version": "0.1.0",
+      "description": "CSA-lure deauth burst: spoof beacon with channel-switch announcement to force EAPOL/PMKID material (pwnagotchi-zero technique; PMF-aware per ADR-0006).",
+      "params": [
+        {
+          "name": "bssid",
+          "type": "string",
+          "required": true,
+          "min": null,
+          "max": null,
+          "enum_values": [],
+          "description": "Target AP BSSID"
+        },
+        {
+          "name": "channel",
+          "type": "int",
+          "required": true,
+          "min": 1,
+          "max": 196,
+          "enum_values": [],
+          "description": "AP channel"
+        }
+      ],
+      "returns": [
+        "pcap_path",
+        "pmkid_count",
+        "eapol_count"
+      ],
+      "risk_tier": "high",
+      "arm_required": "deauth",
+      "scope_class": "rf",
+      "parent": null,
+      "timeout_s": 30
+    },
+    {
+      "id": "capture.pmkid_quiet_assoc",
+      "version": "0.1.0",
+      "description": "Quiet association probe: hand-built minimal RSN IE (AKM PSK/SAE) association/reassociation to elicit PMKID without deauth (ProbeNpwn pattern; battery-friendly first pass).",
+      "params": [
+        {
+          "name": "bssid",
+          "type": "string",
+          "required": true,
+          "min": null,
+          "max": null,
+          "enum_values": [],
+          "description": "Target AP BSSID"
+        },
+        {
+          "name": "channel",
+          "type": "int",
+          "required": true,
+          "min": 1,
+          "max": 196,
+          "enum_values": [],
+          "description": "AP channel"
+        }
+      ],
+      "returns": [
+        "pcap_path",
+        "pmkid_count"
+      ],
+      "risk_tier": "medium",
+      "arm_required": "assoc",
+      "scope_class": "rf",
+      "parent": null,
+      "timeout_s": 45
+    }
+  ]
+}

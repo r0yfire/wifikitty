@@ -1,0 +1,15 @@
+{
+  "id": "attack.exfil_file",
+  "version": "0.1.0",
+  "description": "Copy a discovered file to the loot taxonomy (data/output/data_stolen). Gated child of attack.bruteforce_ssh; requires the exfil arm (default-off).",
+  "params": [
+    { "name": "path", "type": "string", "required": true, "description": "Remote file path" },
+    { "name": "max_bytes", "type": "int", "required": true, "min": 1, "max": 10485760, "description": "Size cap (10 MiB)" }
+  ],
+  "returns": ["loot_path", "bytes"],
+  "risk_tier": "high",
+  "arm_required": "exfil",
+  "scope_class": "file",
+  "parent": "attack.bruteforce_ssh",
+  "timeout_s": 120
+}

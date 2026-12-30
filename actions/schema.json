@@ -1,0 +1,63 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://wifikitty.dev/schemas/action-v0.json",
+  "title": "wifikitty action definition (catalog schema v0)",
+  "description": "Hand-authored action definitions in actions/*.json are validated by tools/codegen.py against this schema (structural subset, stdlib-only) and compiled into assets/actions.generated.json — the single source of truth consumed by the Rust core (include_str!) and the Python plugin SDK (ADR-0007).",
+  "type": "object",
+  "required": ["id", "version", "description", "risk_tier"],
+  "additionalProperties": false,
+  "properties": {
+    "id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_.-]+$",
+      "description": "Unique action id, e.g. capture.deauth_csa or attack.bruteforce_ssh."
+    },
+    "version": {
+      "type": "string",
+      "pattern": "^\\d+\\.\\d+\\.\\d+$",
+      "description": "Semantic version of the action contract."
+    },
+    "description": { "type": "string", "minLength": 1 },
+    "params": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["name", "type"],
+        "additionalProperties": false,
+        "properties": {
+          "name": { "type": "string", "pattern": "^[a-z][a-z0-9_]*$" },
+          "type": { "enum": ["string", "int", "float", "bool", "enum"] },
+          "required": { "type": "boolean", "default": false },
+          "min": { "type": "number" },
+          "max": { "type": "number" },
+          "enum_values": { "type": "array", "items": { "type": "string" } },
+          "description": { "type": "string" }
+        }
+      }
+    },
+    "returns": { "type": "array", "items": { "type": "string" } },
+    "risk_tier": {
+      "enum": ["low", "medium", "high"],
+      "description": "ADR-0002: unknown/missing tiers default to HIGH at dispatch; declare explicitly."
+    },
+    "arm_required": {
+      "type": ["string", "null"],
+      "description": "Default-off arm name that must be set at provisioning (ADR-0002). Null = always available."
+    },
+    "scope_class": {
+      "type": "string",
+      "description": "Scoping class for allow/deny lists, e.g. rf, network, host, file."
+    },
+    "parent": {
+      "type": ["string", "null"],
+      "description": "Action id whose success unlocks this child (Bjorn b_parent gating)."
+    },
+    "timeout_s": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 3600,
+      "default": 30,
+      "description": "Watchdog timeout per dispatch (Ragnar _execute_with_timeout pattern)."
+    }
+  }
+}

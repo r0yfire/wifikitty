@@ -1,0 +1,14 @@
+{
+  "id": "capture.pmkid_quiet_assoc",
+  "version": "0.1.0",
+  "description": "Quiet association probe: hand-built minimal RSN IE (AKM PSK/SAE) association/reassociation to elicit PMKID without deauth (ProbeNpwn pattern; battery-friendly first pass).",
+  "params": [
+    { "name": "bssid", "type": "string", "required": true, "description": "Target AP BSSID" },
+    { "name": "channel", "type": "int", "required": true, "min": 1, "max": 196, "description": "AP channel" }
+  ],
+  "returns": ["pcap_path", "pmkid_count"],
+  "risk_tier": "medium",
+  "arm_required": "assoc",
+  "scope_class": "rf",
+  "timeout_s": 45
+}

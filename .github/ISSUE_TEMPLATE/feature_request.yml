@@ -1,0 +1,29 @@
+name: Feature request
+description: New action, lever, plugin capability, or doc gap
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem statement
+      description: What can wifikitty not do today that it should?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposal
+      description: |
+        For new actions: sketch the JSON per actions/schema.json —
+        risk_tier, arm_required, parent gating, timeout_s.
+    validations:
+      required: true
+  - type: checkboxes
+    id: safety
+    attributes:
+      label: Safety pre-check (ADR-0002)
+      options:
+        - label: This would be default-off (arm-gated) unless purely passive
+          required: false
+        - label: I checked prior art in docs/research/ surveys
+          required: false

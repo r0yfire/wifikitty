@@ -17,6 +17,10 @@ venv/
 .coverage
 htmlcov/
 
+# --- Rust ---
+/target/
+**/*.rs.bk
+
 # --- Editors / OS ---
 .vscode/
 .idea/

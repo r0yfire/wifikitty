@@ -1,0 +1,248 @@
+//! Action catalog: typed schema + validation (ADR-0007, ADR-0002).
+//!
+//! The generated catalog (`assets/actions.generated.json`, emitted by
+//! `tools/codegen.py` from the hand-authored definitions in `actions/`) is
+//! the single source of truth for what the device can do. Rust consumes it
+//! here; the Python plugin SDK loads the same generated JSON, so schema,
+//! gate, and docs cannot drift across the two languages.
+
+use std::collections::HashSet;
+
+use serde::{Deserialize, Serialize};
+
+/// Generated catalog embedded at compile time (freshness enforced in CI).
+pub const GENERATED_CATALOG: &str = include_str!("../assets/actions.generated.json");
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RiskTier {
+    Low,
+    Medium,
+    High,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ParamType {
+    String,
+    Int,
+    Float,
+    Bool,
+    Enum,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ActionParam {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub param_type: ParamType,
+    #[serde(default)]
+    pub required: bool,
+    #[serde(default)]
+    pub min: Option<f64>,
+    #[serde(default)]
+    pub max: Option<f64>,
+    #[serde(default)]
+    pub enum_values: Vec<String>,
+    #[serde(default)]
+    pub description: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ActionSpec {
+    pub id: String,
+    pub version: String,
+    pub description: String,
+    #[serde(default)]
+    pub params: Vec<ActionParam>,
+    #[serde(default)]
+    pub returns: Vec<String>,
+    pub risk_tier: RiskTier,
+    /// Arm that must be set for this action to dispatch (ADR-0002).
+    /// `None` means always available (passive / maintenance actions).
+    #[serde(default)]
+    pub arm_required: Option<String>,
+    #[serde(default)]
+    pub scope_class: String,
+    /// Parent action whose success unlocks this child (Bjorn gating pattern).
+    #[serde(default)]
+    pub parent: Option<String>,
+    #[serde(default = "default_timeout_s")]
+    pub timeout_s: u64,
+}
+
+fn default_timeout_s() -> u64 {
+    30
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Catalog {
+    pub schema_version: String,
+    pub actions: Vec<ActionSpec>,
+}
+
+impl ActionSpec {
+    /// Field-level validation. Catalog-level checks (unique ids, parent
+    /// references) live in [`Catalog::validate`].
+    pub fn validate(&self) -> Result<(), String> {
+        let id_ok = !self.id.is_empty()
+            && self
+                .id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+        if !id_ok {
+            return Err(format!("action id {:?} has invalid characters", self.id));
+        }
+        if self.version.is_empty() {
+            return Err(format!("action {} has empty version", self.id));
+        }
+        if self.timeout_s == 0 || self.timeout_s > 3600 {
+            return Err(format!(
+                "action {} timeout_s {} out of range (1..=3600)",
+                self.id, self.timeout_s
+            ));
+        }
+        let mut seen: HashSet<&str> = HashSet::new();
+        for p in &self.params {
+            if p.name.is_empty() {
+                return Err(format!("action {} has empty param name", self.id));
+            }
+            if !seen.insert(p.name.as_str()) {
+                return Err(format!("action {} has duplicate param {}", self.id, p.name));
+            }
+            if p.param_type == ParamType::Enum && p.enum_values.is_empty() {
+                return Err(format!(
+                    "action {} param {} is enum without values",
+                    self.id, p.name
+                ));
+            }
+            if let (Some(min), Some(max)) = (p.min, p.max) {
+                if min > max {
+                    return Err(format!("action {} param {} has min > max", self.id, p.name));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Catalog {
+    /// Parse + validate a catalog JSON string (used for the embedded
+    /// generated catalog and in tests).
+    pub fn parse_generated(json: &str) -> Result<Catalog, String> {
+        let catalog: Catalog = serde_json::from_str(json).map_err(|e| e.to_string())?;
+        catalog.validate()?;
+        Ok(catalog)
+    }
+
+    /// Load the generated catalog embedded at compile time.
+    pub fn load_generated() -> Result<Catalog, String> {
+        Catalog::parse_generated(GENERATED_CATALOG)
+    }
+
+    pub fn get(&self, id: &str) -> Option<&ActionSpec> {
+        self.actions.iter().find(|a| a.id == id)
+    }
+
+    /// Full validation: per-action field checks, unique ids, and parent
+    /// references that resolve to known actions.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.schema_version.is_empty() {
+            return Err("catalog schema_version missing".into());
+        }
+        let mut ids: HashSet<&str> = HashSet::new();
+        for a in &self.actions {
+            a.validate()?;
+            if !ids.insert(a.id.as_str()) {
+                return Err(format!("duplicate action id {}", a.id));
+            }
+        }
+        for a in &self.actions {
+            if let Some(parent) = &a.parent {
+                if !ids.contains(parent.as_str()) {
+                    return Err(format!(
+                        "action {} references unknown parent {}",
+                        a.id, parent
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spec(id: &str) -> ActionSpec {
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "version": "0.1.0",
+            "description": "test action",
+            "risk_tier": "low",
+        }))
+        .expect("valid spec fixture")
+    }
+
+    #[test]
+    fn embedded_generated_catalog_loads_and_validates() {
+        let catalog = Catalog::load_generated().expect("generated catalog must be valid");
+        assert!(
+            !catalog.actions.is_empty(),
+            "M0 demo catalog must not be empty"
+        );
+    }
+
+    #[test]
+    fn duplicate_ids_rejected() {
+        let catalog = Catalog {
+            schema_version: "0".into(),
+            actions: vec![spec("a.b"), spec("a.b")],
+        };
+        assert!(catalog.validate().is_err());
+    }
+
+    #[test]
+    fn unknown_parent_rejected() {
+        let mut child = spec("child");
+        child.parent = Some("nope".into());
+        let catalog = Catalog {
+            schema_version: "0".into(),
+            actions: vec![child],
+        };
+        assert!(catalog.validate().is_err());
+    }
+
+    #[test]
+    fn bad_timeout_rejected() {
+        let mut s = spec("x");
+        s.timeout_s = 0;
+        assert!(s.validate().is_err());
+        s.timeout_s = 3601;
+        assert!(s.validate().is_err());
+    }
+
+    #[test]
+    fn enum_without_values_rejected() {
+        let mut s = spec("x");
+        s.params.push(ActionParam {
+            name: "mode".into(),
+            param_type: ParamType::Enum,
+            required: true,
+            min: None,
+            max: None,
+            enum_values: vec![],
+            description: String::new(),
+        });
+        assert!(s.validate().is_err());
+    }
+
+    #[test]
+    fn invalid_id_chars_rejected() {
+        let mut s = spec("ok_id-1.2");
+        assert!(s.validate().is_ok());
+        s.id = "has space".into();
+        assert!(s.validate().is_err());
+    }
+}

@@ -1,0 +1,7 @@
+{
+  "comment": "Example reward weights for the cracked-results-as-reward loop (ADR-0004). Matches src/sim.rs constants; M1 moves these into the pet/ economy layer.",
+  "xp_per_crack": 100,
+  "xp_per_capture": 10,
+  "xp_per_service_identified": 5,
+  "decay_per_idle_day": 1
+}

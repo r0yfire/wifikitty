@@ -1,0 +1,5 @@
+{
+  "comment": "Example arm preset (M1 provisioning input). Default-off per ADR-0002: an arm not listed here stays disarmed, and every action whose catalog spec names it is denied at dispatch.",
+  "armed": ["deauth", "assoc", "join_attack", "crack_upload"],
+  "notes": "exfil is deliberately absent — the sim hunt demonstrates the denial path (src/sim.rs demo_arms)."
+}

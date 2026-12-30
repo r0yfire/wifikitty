@@ -1,0 +1,14 @@
+{
+  "id": "capture.deauth_csa",
+  "version": "0.1.0",
+  "description": "CSA-lure deauth burst: spoof beacon with channel-switch announcement to force EAPOL/PMKID material (pwnagotchi-zero technique; PMF-aware per ADR-0006).",
+  "params": [
+    { "name": "bssid", "type": "string", "required": true, "description": "Target AP BSSID" },
+    { "name": "channel", "type": "int", "required": true, "min": 1, "max": 196, "description": "AP channel" }
+  ],
+  "returns": ["pcap_path", "pmkid_count", "eapol_count"],
+  "risk_tier": "high",
+  "arm_required": "deauth",
+  "scope_class": "rf",
+  "timeout_s": 30
+}
