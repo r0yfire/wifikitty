@@ -21,14 +21,14 @@ the current work program, since M1's radio work needs the deferred Pi.
 | # | Bjorn capability (source) | wifikitty equivalent | Status / gap | Work item |
 |---|---|---|---|---|
 | 1 | WiFi-join gate: `is_wifi_connected()` blocks the orchestrator until joined (`Bjorn.py`) | Join-driver with portal fallback (M3, §8.4); sim models a "joined" precondition | Gap: no join-driver yet (radio deferred); sim precondition is implicit | M3 join-driver; until then sim emits `Joined {ssid}` events |
-| 2 | Subnet scan: alive-host discovery + 40-port list, `scan_interval: 180` (`scanning.py`, config) | `attack.identify_services` (single host, low risk, armed) | Partial: no whole-subnet discovery action, no port-list policy, no periodic re-scan | Add `network.discover_hosts` (scope_class=network) + sim host inventory + rescan cadence in orchestrator loop |
+| 2 | Subnet scan: alive-host discovery + 40-port list, `scan_interval: 180` (`scanning.py`, config) | `network.discover_hosts` action + engine-scheduled rescan cadence (180 s default) | **Closed at policy level** (a8e6c30/ad78452); real ARP/ping sweep follows M3 drivers; port list becomes scan-profile config | done (loop level) |
 | 3 | Port-match gating: action fires only if its port is open on that row (`orchestrator.py` `action.port in ports`) | Dispatch gate has no port condition | Gap | Schema `ports` array + fail-closed port-condition gate in `dispatch::check` (request carries verified `open_ports`) |
-| 4 | Vuln scan: `nmap --script vuln -T2` every 900 s (`nmap_vuln_scanner.py`) | No action yet | Gap | Add `attack.vuln_scan` (medium risk, parent `identify_services`); sim fake-vuln DB; schedule interval in engine, not wall-clock |
-| 5 | Credential brute force: connectors for **ftp, ssh, smb, rdp, sql, telnet** with users/passwords wordlists + parallel workers (`actions/*_connector.py`) | `attack.bruteforce_ssh` only | Partial: 1 of 6 services | Add `attack.bruteforce_ftp`, `attack.bruteforce_smb`, `attack.bruteforce_telnet` (high risk, armed, parent `identify_services`, port-condition per §9); rdp/sql follow the same template |
-| 6 | Parent chaining **per row**: child runs only if parent succeeded *for that host* (`b_parent_action` + per-row status) | `parent_success: HashSet<action>` — global, not per-target | Partial: gating exists but leaks across hosts | Per-target success bookkeeping: `HashMap<action, HashSet<target>>`, target = `host` param (§8.4 "per-(host,action)") |
-| 7 | Retry policy: failed actions retried after 600 s, optional success retry 900 s, per-(action,row) bookkeeping ("battery") | Rate windows exist; no outcome-aware retry | Gap | `retry` policy in dispatch state: last outcome+epoch per (action,target); deny while in cooldown (engine passes virtual clock) |
-| 8 | Blacklists: MAC + IP scan/attack exclusions (`mac_scan_blacklist`, `ip_scan_blacklist`) | `ScopePolicy` has SSID allow/deny + RSSI floor only | Gap | `deny_hosts` in `ScopePolicy` + request host check; provisioning-time config (§8.6) |
-| 9 | Exfiltration: `steal_files_{ftp,smb,ssh,rdp,telnet}` + `steal_data_sql`, configured names/extensions (`steal_file_names/extensions`) | `attack.exfil_file` (generic, arm `exfil` default-off, parent bruteforce_ssh) | Partial: one generic action; no per-service children, no loot output records | Per-service exfil via port-condition + generic file/db params; sim writes loot records into §8.8 `loot/` taxonomy |
+| 4 | Vuln scan: `nmap --script vuln -T2` every 900 s (`nmap_vuln_scanner.py`) | `attack.vuln_scan` (quick/deep budget tiers) + engine per-host 900 s schedule | **Closed at policy level** (a8e6c30/ad78452); real scanner backend follows M3 drivers | done (loop level) |
+| 5 | Credential brute force: connectors for **ftp, ssh, smb, rdp, sql, telnet** with users/passwords wordlists + parallel workers (`actions/*_connector.py`) | `attack.bruteforce_{ssh,ftp,smb,telnet,rdp,sql}` — all six, port-conditioned, armed, watchdog-timed | **Closed 2026-12-30** (catalog 12 actions; sim/oracle-level behavior; real connectors land with M3 drivers) | done — parallel-worker tuning follows real-hardware testing |
+| 6 | Parent chaining **per row**: child runs only if parent succeeded *for that host* (`b_parent_action` + per-row status) | `DispatchState.parent_success` keyed per target host ("" = global); any-of `parents` lists supported | **Closed 2026-12-30** (a8e6c30 + ad78452) | done |
+| 7 | Retry policy: failed actions retried after 600 s, optional success retry 900 s, per-(action,row) bookkeeping ("battery") | `RetryPolicy` outcome-aware cooldowns per (action,target) on the injected clock | **Closed 2026-12-30** (a8e6c30) | done |
+| 8 | Blacklists: MAC + IP scan/attack exclusions (`mac_scan_blacklist`, `ip_scan_blacklist`) | `ScopePolicy.deny_hosts` enforced at the dispatch gate | **Closed for IP/host** (a8e6c30); MAC-list mapping follows join-driver | done (host scope) |
+| 9 | Exfiltration: `steal_files_{ftp,smb,ssh,rdp,telnet}` + `steal_data_sql`, configured names/extensions (`steal_file_names/extensions`) | `attack.exfil_file` gated by ANY credential crack (any-of `parents`, per target), arm `exfil` default-off; loot JSONL records (§8.8) | **Closed at action/gate level** (ad78452); per-service file pickers follow real connectors | done (generic) |
 | 10 | Persistence: CSV outputs `scan_results, crackedpwd, data_stolen, vulnerabilities, zombies` (`data/output/`) | Typed manifests (`manifest.rs`) + §8.8 layout (JSONL, not CSV) | Better by design; gap: no loot/vuln record writers yet | JSONL writers for loot + vuln findings in engine state dir; manifests already typed |
 | 11 | Periodic commentary: themed random comments, 15–30 s delays (`comment.py`) | Pet comment ladder: LLM → on-device model → offline templates, "never silent" (§8.7, M4) | Deferred to M4 — and deliberately better (3-tier, never-silent) | M4 |
 | 12 | Web UI + e-paper status (index/loot/netkb/network/credentials pages, epd display) | M5 web/maintenance UI + M4 e-ink face service; identity-only webhooks, redaction (§8.6) | Deferred — better by design (hygiene rules) | M4/M5 |
@@ -55,6 +55,13 @@ the current work program, since M1's radio work needs the deferred Pi.
 - **Clean-room licensing** (MIT core, ADR-0008) — parity without copying.
 
 ## 3. M3-first build scope (hardware-free, this work program)
+
+> **Status 2026-12-30:** steps 1–4 below landed (commits a8e6c30, a68f338,
+> ad78452) **plus** the orchestrator engine itself (`src/engine.rs`:
+> scheduled loop, skip-cracked targeting, loot/findings JSONL) and the
+> `wifikitty engine` CLI demo. What remains hardware-bound: real radio
+> join-driver, ARP discovery, and service-connector I/O behind the engine's
+> injected inputs.
 
 Ordered, each independently shippable with host checks green:
 
