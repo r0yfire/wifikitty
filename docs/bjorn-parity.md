@@ -1,0 +1,104 @@
+# Bjorn parity matrix
+
+Status: living document (created 2026-12-30 during M0 closure).
+
+Owner directive: *"It should work as good as Bjorn after joining a network,
+or better. Same tools, or better."* This doc maps every Bjorn (v1.0.0 alpha
+2, `references/Bjorn`) post-network-join capability to its wifikitty
+equivalent, names the gap, and pins the work item that closes it. Bjorn is
+clean-room reference only (ADR-0008): we match *behavior*, reimplemented
+against wifikitty's own catalog/dispatch contracts — no code from
+`references/` may cross into `src/` or `plugins/`.
+
+Roadmap mapping: Bjorn-parity behavior is **M3** (join & attack pipeline,
+PROJECT_PLAN.md §9). §9's parallelization note allows M3's hardware-free
+core (catalog breadth, dispatch-gate semantics, plugin contracts, sim
+scenarios) to proceed in parallel with M1 once M0 lands — which is exactly
+the current work program, since M1's radio work needs the deferred Pi.
+
+## 1. Capability matrix
+
+| # | Bjorn capability (source) | wifikitty equivalent | Status / gap | Work item |
+|---|---|---|---|---|
+| 1 | WiFi-join gate: `is_wifi_connected()` blocks the orchestrator until joined (`Bjorn.py`) | Join-driver with portal fallback (M3, §8.4); sim models a "joined" precondition | Gap: no join-driver yet (radio deferred); sim precondition is implicit | M3 join-driver; until then sim emits `Joined {ssid}` events |
+| 2 | Subnet scan: alive-host discovery + 40-port list, `scan_interval: 180` (`scanning.py`, config) | `attack.identify_services` (single host, low risk, armed) | Partial: no whole-subnet discovery action, no port-list policy, no periodic re-scan | Add `network.discover_hosts` (scope_class=network) + sim host inventory + rescan cadence in orchestrator loop |
+| 3 | Port-match gating: action fires only if its port is open on that row (`orchestrator.py` `action.port in ports`) | Dispatch gate has no port condition | Gap | Schema `ports` array + fail-closed port-condition gate in `dispatch::check` (request carries verified `open_ports`) |
+| 4 | Vuln scan: `nmap --script vuln -T2` every 900 s (`nmap_vuln_scanner.py`) | No action yet | Gap | Add `attack.vuln_scan` (medium risk, parent `identify_services`); sim fake-vuln DB; schedule interval in engine, not wall-clock |
+| 5 | Credential brute force: connectors for **ftp, ssh, smb, rdp, sql, telnet** with users/passwords wordlists + parallel workers (`actions/*_connector.py`) | `attack.bruteforce_ssh` only | Partial: 1 of 6 services | Add `attack.bruteforce_ftp`, `attack.bruteforce_smb`, `attack.bruteforce_telnet` (high risk, armed, parent `identify_services`, port-condition per §9); rdp/sql follow the same template |
+| 6 | Parent chaining **per row**: child runs only if parent succeeded *for that host* (`b_parent_action` + per-row status) | `parent_success: HashSet<action>` — global, not per-target | Partial: gating exists but leaks across hosts | Per-target success bookkeeping: `HashMap<action, HashSet<target>>`, target = `host` param (§8.4 "per-(host,action)") |
+| 7 | Retry policy: failed actions retried after 600 s, optional success retry 900 s, per-(action,row) bookkeeping ("battery") | Rate windows exist; no outcome-aware retry | Gap | `retry` policy in dispatch state: last outcome+epoch per (action,target); deny while in cooldown (engine passes virtual clock) |
+| 8 | Blacklists: MAC + IP scan/attack exclusions (`mac_scan_blacklist`, `ip_scan_blacklist`) | `ScopePolicy` has SSID allow/deny + RSSI floor only | Gap | `deny_hosts` in `ScopePolicy` + request host check; provisioning-time config (§8.6) |
+| 9 | Exfiltration: `steal_files_{ftp,smb,ssh,rdp,telnet}` + `steal_data_sql`, configured names/extensions (`steal_file_names/extensions`) | `attack.exfil_file` (generic, arm `exfil` default-off, parent bruteforce_ssh) | Partial: one generic action; no per-service children, no loot output records | Per-service exfil via port-condition + generic file/db params; sim writes loot records into §8.8 `loot/` taxonomy |
+| 10 | Persistence: CSV outputs `scan_results, crackedpwd, data_stolen, vulnerabilities, zombies` (`data/output/`) | Typed manifests (`manifest.rs`) + §8.8 layout (JSONL, not CSV) | Better by design; gap: no loot/vuln record writers yet | JSONL writers for loot + vuln findings in engine state dir; manifests already typed |
+| 11 | Periodic commentary: themed random comments, 15–30 s delays (`comment.py`) | Pet comment ladder: LLM → on-device model → offline templates, "never silent" (§8.7, M4) | Deferred to M4 — and deliberately better (3-tier, never-silent) | M4 |
+| 12 | Web UI + e-paper status (index/loot/netkb/network/credentials pages, epd display) | M5 web/maintenance UI + M4 e-ink face service; identity-only webhooks, redaction (§8.6) | Deferred — better by design (hygiene rules) | M4/M5 |
+| 13 | Manual mode toggle (`manual_mode` config) | Everything is dispatch-gated; provisioning presets ("passive only"/"home lab"/"field day") (§8.6) | Better by design | M5 portal/presets |
+
+## 2. Where wifikitty is structurally ahead (keep, don't regress)
+
+- **Single validated dispatch gate** (`src/dispatch.rs`): schema → arm →
+  parent → scope → rate → daily budget, one path, control-char/smuggling
+  guards. Bjorn calls action classes directly with no central policy.
+- **Default-off arms + explicit risk tiers**: unknown tier = HIGH at
+  dispatch. Bjorn attacks everything reachable the moment it joins.
+- **Codegen-enforced catalog** (`tools/codegen.py` →
+  `assets/actions.generated.json` consumed by Rust *and* the Python SDK):
+  one contract, freshness checked in CI. Bjorn discovers actions by
+  dynamic import with no schema.
+- **Declared watchdog timeouts per action** (`timeout_s` in schema,
+  Ragnar pattern) instead of ad-hoc threading.
+- **Learning loop**: crack outcomes feed L1 bandit correction + L2 gene
+  crystallization + pet XP (ADR-0004/0005) — the gap *all 14 references*
+  (Bjorn included) leave open. Post-join attacking is the highest-XP tier.
+- **Typed manifests + loot taxonomy** instead of loose CSVs; secrets
+  hygiene and redaction as first-class rules (§8.6).
+- **Clean-room licensing** (MIT core, ADR-0008) — parity without copying.
+
+## 3. M3-first build scope (hardware-free, this work program)
+
+Ordered, each independently shippable with host checks green:
+
+1. **Catalog breadth** (`actions/*.json` + schema + codegen + regen):
+   - `network.discover_hosts` — low risk, arm `join_attack`, scope
+     network; params: `cidr` (string), returns `hosts[]`.
+   - `attack.vuln_scan` — medium, arm `join_attack`, parent
+     `identify_services`; params: `host`, `profile` enum
+     (quick/deep → maps to Bjorn's `-T2` cadence budget), returns
+     `findings[]`.
+   - `attack.bruteforce_ftp` / `attack.bruteforce_smb` /
+     `attack.bruteforce_telnet` — high, arm `join_attack`, parent
+     `identify_services`, `ports: [<service port>]` port-condition,
+     `wordlist` enum as with ssh.
+2. **Gate extensions** (`src/dispatch.rs` + schema v0 additive fields):
+   - `ports: [int]` on action spec → fail-closed port-condition check
+     (request carries `open_ports` from verified scan; missing port info =
+     deny, consistent with unknown=HIGH).
+   - Per-target parent gating (host param = target key).
+   - Retry cooldown accounting per (action,target) with injectable clock.
+   - `deny_hosts` in `ScopePolicy`.
+3. **Plugin SDK parity** (`plugins/`): regenerated catalog flows through
+   `wifikitty_sdk`; host exposes scan/identify/bruteforce plugin contracts
+   with the same validation rules (ruff/mypy clean, 3.11+ semantics).
+4. **Extended sim hunt** (`src/sim.rs`): scripted network with fake hosts
+   (open/closed ports, one vuln-rich, one blacklisted, one cracked-SSH),
+   running discover → identify → vuln → brute-force → exfil → loot-record
+   persistence, exercising every new denial path (port condition,
+   blacklist, retry cooldown, per-target parent) plus XP flow.
+
+Out of M3-first scope (tracked, deferred): radio join-driver + ARP
+discovery on real hardware (Pi deferred by owner 2026-12-30), rdp/sql
+connectors (template exists after ftp/smb land), web/e-ink surfaces (M4/M5),
+LLM comment tier (M4).
+
+## 4. Evidence trail
+
+- Bjorn recon 2026-12-30: `orchestrator.py` (parent chaining, port-match,
+  retry delays, blacklists, scan/vuln intervals), `actions/*.py` (6
+  connectors, 6 steal actions, IDLE, log_standalone),
+  `config/shared_config.json` (intervals, portlist[40], blacklists,
+  steal_file_names/extensions, timewait knobs), `data/output/` taxonomy
+  (scan_results, crackedpwd, data_stolen, vulnerabilities, zombies),
+  web/ pages, `comment.py` theme system.
+- wifikitty side: `src/dispatch.rs` (gate order), `actions/schema.json`
+  (v0 fields incl. arm/parent/timeout), `src/sim.rs` (M0 scripted hunt),
+  `plugins/` SDK + generated catalog.
