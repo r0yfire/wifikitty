@@ -26,14 +26,23 @@ tree; see [NOTICE](NOTICE)).
 ## Quickstart (no hardware needed)
 
 ```sh
-cargo run -- sim        # scripted hunt: scan → capture levers → crack-sync → reward
+cargo run -- sim        # scripted hunt: scan → capture levers → crack-sync → reward,
+                        #   then the post-join parity hunt (discover → identify →
+                        #   vuln → brute-force → exfil → loot) over fake hosts
+cargo run -- engine     # orchestrator loop: scheduled scan/vuln/brute-force/exfil
+                        #   through the single dispatch gate + loot/findings JSONL
 cargo run -- validate   # dump + validate the generated action catalog
 python tools/codegen.py # regenerate catalog artifacts after editing actions/*.json
-pytest                  # Python SDK + plugin host tests
+pytest                  # Python SDK + plugin host + example-plugin tests
 ```
 
 `sim` runs the whole hunt/reward loop against fake APs and a fake cracker —
-including the safety gates denying gated/unarmed actions (ADR-0002).
+including the safety gates denying gated/unarmed actions (ADR-0002). `engine`
+runs the autonomous post-join orchestrator (Bjorn-parity loop,
+[`docs/bjorn-parity.md`](docs/bjorn-parity.md)): scheduled discovery, per-host
+identify, vuln assessment, armed brute-force sweeps and exfil children — all
+decisions through the one validated dispatch path. Example plugin contracts
+live in [`plugins/examples/`](plugins/examples/).
 
 ## Repository layout
 
