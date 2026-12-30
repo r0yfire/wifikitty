@@ -22,6 +22,30 @@ def test_generated_catalog_loads() -> None:
         "capture.pmkid_quiet_assoc",
     }
     assert expected <= set(catalog)
+    # Parity-hunt additions (docs/bjorn-parity.md §3).
+    parity = {
+        "network.discover_hosts",
+        "attack.vuln_scan",
+        "attack.bruteforce_ftp",
+        "attack.bruteforce_smb",
+        "attack.bruteforce_telnet",
+    }
+    assert parity <= set(catalog)
+
+
+def test_port_conditions_exposed() -> None:
+    """Port-condition gating flows through the generated catalog (ADR-0007)."""
+    expected_ports = {
+        "attack.bruteforce_ssh": (22,),
+        "attack.bruteforce_ftp": (21,),
+        "attack.bruteforce_smb": (445,),
+        "attack.bruteforce_telnet": (23,),
+    }
+    for action_id, ports in expected_ports.items():
+        spec = get_action_spec(action_id)
+        assert spec.ports == ports, f"{action_id} port condition mismatch"
+    # Actions without a port condition expose an empty tuple.
+    assert get_action_spec("attack.identify_services").ports == ()
 
 
 def test_bruteforce_spec_fields() -> None:
