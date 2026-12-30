@@ -20,6 +20,6 @@ select = ["E4", "E7", "E9", "F", "I", "B", "UP"]
 
 [tool.mypy]
 python_version = "3.11"
-files = ["plugins/wifikitty_sdk", "plugins/wifikitty_host", "tools"]
+files = ["plugins/wifikitty_sdk", "plugins/wifikitty_host", "plugins/examples", "tools"]
 disallow_untyped_defs = true
 warn_return_any = true

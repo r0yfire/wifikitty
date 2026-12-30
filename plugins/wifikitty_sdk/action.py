@@ -111,3 +111,27 @@ class Action:
         raise NotImplementedError(
             f"action '{self.action_id}' must implement run()"
         )
+
+
+def port_condition_error(
+    spec: ActionSpec, open_ports: list[int] | None
+) -> str | None:
+    """Mirror of the Rust fail-closed port-condition gate (`src/dispatch.rs`).
+
+    Returns None when the action may proceed on the given verified port
+    state, else the denial reason a dispatch would produce. Plugin authors
+    get the same feedback at development time as the engine gate.
+    """
+    if not spec.ports:
+        return None
+    if open_ports is None:
+        return (
+            f"action '{spec.id}' requires port condition {list(spec.ports)} "
+            f"but target port state is unverified (fail-closed)"
+        )
+    if not any(p in open_ports for p in spec.ports):
+        return (
+            f"action '{spec.id}' port condition {list(spec.ports)} not met "
+            f"on target (open: {open_ports})"
+        )
+    return None

@@ -10,10 +10,12 @@ from .host import (
     SUPPORTED_HOOK_API_VERSION,
     PluginRegistration,
     discover_plugin_actions,
+    register_plugin_module,
 )
 
 __all__ = [
     "SUPPORTED_HOOK_API_VERSION",
     "PluginRegistration",
     "discover_plugin_actions",
+    "register_plugin_module",
 ]
