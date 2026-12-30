@@ -265,6 +265,48 @@ mod tests {
         assert!(s.validate().is_err());
     }
 
+    /// M0 exit criterion (PROJECT_PLAN §9): the catalog validates a dummy
+    /// action end-to-end — the same JSON path the generated artifact takes
+    /// (parse + full validation) — and rejects broken variants.
+    #[test]
+    fn dummy_action_validates_end_to_end() {
+        let json = r#"{
+            "schema_version": "0",
+            "actions": [
+                {
+                    "id": "probe.dummy_parent",
+                    "version": "0.1.0",
+                    "description": "dummy parent for M0 exit-criteria evidence",
+                    "risk_tier": "low",
+                    "params": [
+                        { "name": "target", "type": "string", "required": true }
+                    ]
+                },
+                {
+                    "id": "probe.dummy_child",
+                    "version": "0.1.0",
+                    "description": "dummy gated child",
+                    "risk_tier": "high",
+                    "parent": "probe.dummy_parent",
+                    "ports": [22],
+                    "timeout_s": 300
+                }
+            ]
+        }"#;
+        let catalog = Catalog::parse_generated(json).expect("dummy action must validate");
+        let child = catalog
+            .get("probe.dummy_child")
+            .expect("dummy child present");
+        assert_eq!(child.ports, vec![22]);
+        assert_eq!(child.parent.as_deref(), Some("probe.dummy_parent"));
+        // Broken variant: the child's parent reference no longer resolves.
+        let broken = json.replace(
+            "\"parent\": \"probe.dummy_parent\"",
+            "\"parent\": \"probe.ghost\"",
+        );
+        assert!(Catalog::parse_generated(&broken).is_err());
+    }
+
     #[test]
     fn invalid_id_chars_rejected() {
         let mut s = spec("ok_id-1.2");

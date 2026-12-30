@@ -7,7 +7,12 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from wifikitty_sdk import CatalogError, get_action_spec, load_catalog
+from wifikitty_sdk import (
+    CatalogError,
+    get_action_spec,
+    load_catalog,
+    port_condition_error,
+)
 
 
 def test_generated_catalog_loads() -> None:
@@ -90,6 +95,37 @@ def test_unknown_parent_rejected(tmp_path: Path) -> None:
     path = _write_catalog(tmp_path, [action])
     with pytest.raises(CatalogError, match="unknown parent"):
         load_catalog(path)
+
+
+def test_dummy_action_validates_end_to_end(tmp_path: Path) -> None:
+    """M0 exit criterion (PROJECT_PLAN §9): a dummy action validates
+    end-to-end in Python — file → loader validation → usable spec +
+    gate mirror; broken variants are rejected."""
+    parent: dict[str, Any] = {
+        "id": "probe.dummy_parent",
+        "version": "0.1.0",
+        "risk_tier": "low",
+        "params": [{"name": "target", "type": "string", "required": True}],
+    }
+    child: dict[str, Any] = {
+        "id": "probe.dummy_child",
+        "version": "0.1.0",
+        "risk_tier": "high",
+        "parent": "probe.dummy_parent",
+        "ports": [22],
+        "timeout_s": 300,
+    }
+    catalog = load_catalog(_write_catalog(tmp_path, [parent, child]))
+    spec = catalog["probe.dummy_child"]
+    assert spec.parent == "probe.dummy_parent"
+    assert spec.ports == (22,)
+    assert port_condition_error(spec, [22]) is None
+    assert port_condition_error(spec, None) is not None  # fail-closed
+    # Broken variants: unresolvable parent, bad risk tier.
+    with pytest.raises(CatalogError, match="unknown parent"):
+        load_catalog(_write_catalog(tmp_path, [parent, {**child, "parent": "ghost"}]))
+    with pytest.raises(CatalogError, match="risk_tier"):
+        load_catalog(_write_catalog(tmp_path, [{**child, "parent": None, "risk_tier": "critical"}]))
 
 
 def test_bad_risk_tier_rejected(tmp_path: Path) -> None:
