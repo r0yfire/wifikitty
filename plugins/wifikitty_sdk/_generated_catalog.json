@@ -45,8 +45,59 @@
       "arm_required": "join_attack",
       "scope_class": "host",
       "parent": "attack.identify_services",
+      "parents": [],
       "ports": [
         21
+      ],
+      "timeout_s": 300
+    },
+    {
+      "id": "attack.bruteforce_rdp",
+      "version": "0.1.0",
+      "description": "RDP credential brute force with rate-limited attempts and watchdog timeout (Bjorn rdp_connector pattern). Gated child of attack.identify_services; port condition 3389 (fail-closed).",
+      "params": [
+        {
+          "name": "host",
+          "type": "string",
+          "required": true,
+          "min": null,
+          "max": null,
+          "enum_values": [],
+          "description": "Target host"
+        },
+        {
+          "name": "port",
+          "type": "int",
+          "required": true,
+          "min": 1,
+          "max": 65535,
+          "enum_values": [],
+          "description": "RDP port"
+        },
+        {
+          "name": "wordlist",
+          "type": "enum",
+          "required": true,
+          "min": null,
+          "max": null,
+          "enum_values": [
+            "small",
+            "medium"
+          ],
+          "description": "Curated wordlist size (Zero W resource ceiling, ADR-0009)"
+        }
+      ],
+      "returns": [
+        "cracked",
+        "credential"
+      ],
+      "risk_tier": "high",
+      "arm_required": "join_attack",
+      "scope_class": "host",
+      "parent": "attack.identify_services",
+      "parents": [],
+      "ports": [
+        3389
       ],
       "timeout_s": 300
     },
@@ -94,8 +145,59 @@
       "arm_required": "join_attack",
       "scope_class": "host",
       "parent": "attack.identify_services",
+      "parents": [],
       "ports": [
         445
+      ],
+      "timeout_s": 300
+    },
+    {
+      "id": "attack.bruteforce_sql",
+      "version": "0.1.0",
+      "description": "SQL credential brute force with rate-limited attempts and watchdog timeout (Bjorn sql_connector pattern). Gated child of attack.identify_services; port condition 1433 (fail-closed). Success feeds the data-theft layer (steal_data_sql equivalent).",
+      "params": [
+        {
+          "name": "host",
+          "type": "string",
+          "required": true,
+          "min": null,
+          "max": null,
+          "enum_values": [],
+          "description": "Target host"
+        },
+        {
+          "name": "port",
+          "type": "int",
+          "required": true,
+          "min": 1,
+          "max": 65535,
+          "enum_values": [],
+          "description": "SQL Server port"
+        },
+        {
+          "name": "wordlist",
+          "type": "enum",
+          "required": true,
+          "min": null,
+          "max": null,
+          "enum_values": [
+            "small",
+            "medium"
+          ],
+          "description": "Curated wordlist size (Zero W resource ceiling, ADR-0009)"
+        }
+      ],
+      "returns": [
+        "cracked",
+        "credential"
+      ],
+      "risk_tier": "high",
+      "arm_required": "join_attack",
+      "scope_class": "host",
+      "parent": "attack.identify_services",
+      "parents": [],
+      "ports": [
+        1433
       ],
       "timeout_s": 300
     },
@@ -143,6 +245,7 @@
       "arm_required": "join_attack",
       "scope_class": "host",
       "parent": "attack.identify_services",
+      "parents": [],
       "ports": [
         22
       ],
@@ -192,6 +295,7 @@
       "arm_required": "join_attack",
       "scope_class": "host",
       "parent": "attack.identify_services",
+      "parents": [],
       "ports": [
         23
       ],
@@ -200,7 +304,7 @@
     {
       "id": "attack.exfil_file",
       "version": "0.1.0",
-      "description": "Copy a discovered file to the loot taxonomy (data/output/data_stolen). Gated child of attack.bruteforce_ssh (per target host); requires the exfil arm (default-off).",
+      "description": "Copy a discovered file to the loot taxonomy (data/output/data_stolen). Gated child of ANY credential crack (any-of parents: the brute-force connectors), per target host; requires the exfil arm (default-off).",
       "params": [
         {
           "name": "host",
@@ -237,7 +341,15 @@
       "risk_tier": "high",
       "arm_required": "exfil",
       "scope_class": "file",
-      "parent": "attack.bruteforce_ssh",
+      "parent": null,
+      "parents": [
+        "attack.bruteforce_ssh",
+        "attack.bruteforce_ftp",
+        "attack.bruteforce_smb",
+        "attack.bruteforce_telnet",
+        "attack.bruteforce_rdp",
+        "attack.bruteforce_sql"
+      ],
       "ports": [],
       "timeout_s": 120
     },
@@ -264,6 +376,7 @@
       "arm_required": "join_attack",
       "scope_class": "host",
       "parent": null,
+      "parents": [],
       "ports": [],
       "timeout_s": 60
     },
@@ -301,6 +414,7 @@
       "arm_required": "join_attack",
       "scope_class": "host",
       "parent": "attack.identify_services",
+      "parents": [],
       "ports": [],
       "timeout_s": 600
     },
@@ -337,6 +451,7 @@
       "arm_required": "deauth",
       "scope_class": "rf",
       "parent": null,
+      "parents": [],
       "ports": [],
       "timeout_s": 30
     },
@@ -372,6 +487,7 @@
       "arm_required": "assoc",
       "scope_class": "rf",
       "parent": null,
+      "parents": [],
       "ports": [],
       "timeout_s": 45
     },
@@ -406,6 +522,7 @@
       "arm_required": "join_attack",
       "scope_class": "network",
       "parent": null,
+      "parents": [],
       "ports": [],
       "timeout_s": 120
     }

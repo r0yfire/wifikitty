@@ -68,6 +68,11 @@ pub struct ActionSpec {
     /// tracked per target host).
     #[serde(default)]
     pub parent: Option<String>,
+    /// Any-of parent list: satisfied when ANY listed parent succeeded for
+    /// the target (Bjorn pattern: one child gated by several equivalent
+    /// parents, e.g. exfil after any credential crack).
+    #[serde(default)]
+    pub parents: Vec<String>,
     /// Port-condition gating (Bjorn port-match): dispatch only when at least
     /// one listed port is verified open on the target. Empty = no condition;
     /// unverified port state is a denial (fail-closed).
@@ -173,8 +178,15 @@ impl Catalog {
             }
         }
         for a in &self.actions {
+            let mut parents: Vec<&str> = Vec::new();
             if let Some(parent) = &a.parent {
-                if !ids.contains(parent.as_str()) {
+                parents.push(parent);
+            }
+            for p in &a.parents {
+                parents.push(p);
+            }
+            for parent in parents {
+                if !ids.contains(parent) {
                     return Err(format!(
                         "action {} references unknown parent {}",
                         a.id, parent

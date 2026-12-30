@@ -2,15 +2,17 @@
 
 # Action catalog
 
-Schema version **0** — 10 actions. Single source of truth: `actions/*.json`; consumed by the Rust core and the Python plugin SDK (ADR-0007). Risk tiers and arms per ADR-0002.
+Schema version **0** — 12 actions. Single source of truth: `actions/*.json`; consumed by the Rust core and the Python plugin SDK (ADR-0007). Risk tiers and arms per ADR-0002.
 
 | Action | Version | Risk | Arm | Parent | Ports | Timeout | Params |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | `attack.bruteforce_ftp` | 0.1.0 | high | join_attack | attack.identify_services | 21 | 300s | host*, port*, wordlist* |
+| `attack.bruteforce_rdp` | 0.1.0 | high | join_attack | attack.identify_services | 3389 | 300s | host*, port*, wordlist* |
 | `attack.bruteforce_smb` | 0.1.0 | high | join_attack | attack.identify_services | 445 | 300s | host*, port*, wordlist* |
+| `attack.bruteforce_sql` | 0.1.0 | high | join_attack | attack.identify_services | 1433 | 300s | host*, port*, wordlist* |
 | `attack.bruteforce_ssh` | 0.1.0 | high | join_attack | attack.identify_services | 22 | 300s | host*, port*, wordlist* |
 | `attack.bruteforce_telnet` | 0.1.0 | high | join_attack | attack.identify_services | 23 | 300s | host*, port*, wordlist* |
-| `attack.exfil_file` | 0.1.0 | high | exfil | attack.bruteforce_ssh | — | 120s | host*, path*, max_bytes* |
+| `attack.exfil_file` | 0.1.0 | high | exfil | — | — | 120s | host*, path*, max_bytes* |
 | `attack.identify_services` | 0.1.0 | low | join_attack | — | — | 60s | host* |
 | `attack.vuln_scan` | 0.1.0 | medium | join_attack | attack.identify_services | — | 600s | host*, profile* |
 | `capture.deauth_csa` | 0.1.0 | high | deauth | — | — | 30s | bssid*, channel* |
@@ -18,10 +20,12 @@ Schema version **0** — 10 actions. Single source of truth: `actions/*.json`; c
 | `network.discover_hosts` | 0.1.0 | low | join_attack | — | — | 120s | cidr*, max_hosts |
 
 - **`attack.bruteforce_ftp`** — FTP credential brute force with rate-limited attempts and watchdog timeout (Bjorn ftp_connector pattern). Gated child of attack.identify_services; port condition 21 (fail-closed).
+- **`attack.bruteforce_rdp`** — RDP credential brute force with rate-limited attempts and watchdog timeout (Bjorn rdp_connector pattern). Gated child of attack.identify_services; port condition 3389 (fail-closed).
 - **`attack.bruteforce_smb`** — SMB credential brute force with rate-limited attempts and watchdog timeout (Bjorn smb_connector pattern). Gated child of attack.identify_services; port condition 445 (fail-closed).
+- **`attack.bruteforce_sql`** — SQL credential brute force with rate-limited attempts and watchdog timeout (Bjorn sql_connector pattern). Gated child of attack.identify_services; port condition 1433 (fail-closed). Success feeds the data-theft layer (steal_data_sql equivalent).
 - **`attack.bruteforce_ssh`** — SSH credential brute force with rate-limited attempts and watchdog timeout (Ragnar _execute_with_timeout pattern). Gated child of attack.identify_services.
 - **`attack.bruteforce_telnet`** — Telnet credential brute force with rate-limited attempts and watchdog timeout (Bjorn telnet_connector pattern). Gated child of attack.identify_services; port condition 23 (fail-closed). Legacy service: high risk tier justified.
-- **`attack.exfil_file`** — Copy a discovered file to the loot taxonomy (data/output/data_stolen). Gated child of attack.bruteforce_ssh (per target host); requires the exfil arm (default-off).
+- **`attack.exfil_file`** — Copy a discovered file to the loot taxonomy (data/output/data_stolen). Gated child of ANY credential crack (any-of parents: the brute-force connectors), per target host; requires the exfil arm (default-off).
 - **`attack.identify_services`** — Post-join service identification: ARP-table host discovery + port scan + service probe on the joined network (Bjorn/loki pattern).
 - **`attack.vuln_scan`** — Vulnerability assessment of an identified host (Bjorn nmap_vuln_scanner pattern: scheduled, throttled scripts). Gated child of attack.identify_services; profile maps to transmit-budget tiers.
 - **`capture.deauth_csa`** — CSA-lure deauth burst: spoof beacon with channel-switch announcement to force EAPOL/PMKID material (pwnagotchi-zero technique; PMF-aware per ADR-0006).

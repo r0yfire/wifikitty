@@ -48,6 +48,7 @@ ACTION_KEYS = {
     "arm_required",
     "scope_class",
     "parent",
+    "parents",
     "ports",
     "timeout_s",
 }
@@ -135,6 +136,11 @@ def validate_action(raw: Any, source: str) -> dict[str, Any]:
         if value is not None and not isinstance(value, str):
             fail(f"{source}: {key} must be a string or null")
 
+    parents_raw = raw.get("parents", [])
+    if not isinstance(parents_raw, list) or not all(isinstance(p, str) for p in parents_raw):
+        fail(f"{source}: parents must be a list of strings")
+    parents = list(parents_raw)
+
     ports_raw = raw.get("ports", [])
     if not isinstance(ports_raw, list) or not all(
         isinstance(p, int) and not isinstance(p, bool) and 1 <= p <= 65535
@@ -155,6 +161,7 @@ def validate_action(raw: Any, source: str) -> dict[str, Any]:
         "arm_required": raw.get("arm_required"),
         "scope_class": raw.get("scope_class", ""),
         "parent": raw.get("parent"),
+        "parents": parents,
         "ports": ports,
         "timeout_s": timeout,
     }
@@ -180,6 +187,9 @@ def build_catalog() -> dict[str, Any]:
         parent = spec["parent"]
         if parent is not None and parent not in by_id:
             raise CatalogError(f"action '{spec['id']}' references unknown parent '{parent}'")
+        for p in spec["parents"]:
+            if p not in by_id:
+                raise CatalogError(f"action '{spec['id']}' references unknown parent '{p}'")
     actions.sort(key=lambda s: s["id"])
     return {"schema_version": SCHEMA_VERSION, "actions": actions}
 

@@ -1,7 +1,7 @@
 {
   "id": "attack.exfil_file",
   "version": "0.1.0",
-  "description": "Copy a discovered file to the loot taxonomy (data/output/data_stolen). Gated child of attack.bruteforce_ssh (per target host); requires the exfil arm (default-off).",
+  "description": "Copy a discovered file to the loot taxonomy (data/output/data_stolen). Gated child of ANY credential crack (any-of parents: the brute-force connectors), per target host; requires the exfil arm (default-off).",
   "params": [
     { "name": "host", "type": "string", "required": true, "description": "Source host (the cracked target; per-target parent gating key)" },
     { "name": "path", "type": "string", "required": true, "description": "Remote file path" },
@@ -11,6 +11,13 @@
   "risk_tier": "high",
   "arm_required": "exfil",
   "scope_class": "file",
-  "parent": "attack.bruteforce_ssh",
+  "parents": [
+    "attack.bruteforce_ssh",
+    "attack.bruteforce_ftp",
+    "attack.bruteforce_smb",
+    "attack.bruteforce_telnet",
+    "attack.bruteforce_rdp",
+    "attack.bruteforce_sql"
+  ],
   "timeout_s": 120
 }

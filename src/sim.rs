@@ -20,13 +20,7 @@ use crate::manifest::{CaptureQuality, ManifestStore};
 /// Fixed clock for deterministic demos and tests.
 pub const DEMO_NOW_EPOCH_S: u64 = 1_700_000_000;
 
-/// XP awarded per cracked target (cyd_loki `addServiceCracked` precedent:
-/// cracks are the highest-XP event tier).
-pub const XP_PER_CRACK: i32 = 100;
-
-/// XP awarded per cracked network service credential — the post-join
-/// attacking tier is the highest tier (docs/bjorn-parity.md §2).
-pub const XP_PER_SERVICE_CRACK: i32 = 150;
+pub use crate::rewards::{XP_PER_CRACK, XP_PER_SERVICE_CRACK};
 
 #[derive(Debug, Clone)]
 pub struct FakeAp {

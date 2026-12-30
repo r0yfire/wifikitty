@@ -43,6 +43,9 @@ class ActionSpec:
     arm_required: str | None
     scope_class: str
     parent: str | None
+    #: Any-of parent list: satisfied when ANY listed parent succeeded for
+    #: the target (Bjorn pattern: exfil gated by any credential crack).
+    parents: tuple[str, ...]
     #: Port-condition gating (Bjorn port-match): empty = no condition;
     #: dispatch fails closed when the target's port state is unverified.
     ports: tuple[int, ...]
@@ -85,6 +88,7 @@ def _parse_action(raw: Any) -> ActionSpec:
         arm_required=raw.get("arm_required"),
         scope_class=str(raw.get("scope_class", "")),
         parent=raw.get("parent"),
+        parents=tuple(str(p) for p in raw.get("parents") or ()),
         ports=tuple(int(p) for p in raw.get("ports") or ()),
         timeout_s=int(raw.get("timeout_s", 30)),
     )
@@ -112,6 +116,9 @@ def load_catalog(path: Path | None = None) -> dict[str, ActionSpec]:
     for spec in specs.values():
         if spec.parent is not None and spec.parent not in specs:
             raise CatalogError(f"action '{spec.id}' references unknown parent '{spec.parent}'")
+        for p in spec.parents:
+            if p not in specs:
+                raise CatalogError(f"action '{spec.id}' references unknown parent '{p}'")
     return specs
 
 

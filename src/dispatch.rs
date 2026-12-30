@@ -191,7 +191,9 @@ pub fn check(
         }
     }
 
-    // 3. Parent gating (Bjorn b_parent pattern, per target host).
+    // 3. Parent gating (Bjorn b_parent pattern, per target host). A child
+    //    is unlocked when its single `parent` — or ANY id in its `parents`
+    //    any-of list — has succeeded for this target (or globally).
     if let Some(parent) = &spec.parent {
         if !state.parent_succeeded(parent, target) {
             return Decision::Denied(format!(
@@ -199,6 +201,17 @@ pub fn check(
                 spec.id, parent, target
             ));
         }
+    }
+    if !spec.parents.is_empty()
+        && !spec
+            .parents
+            .iter()
+            .any(|p| state.parent_succeeded(p, target))
+    {
+        return Decision::Denied(format!(
+            "action {} gated: no parent in {:?} succeeded for target `{}`",
+            spec.id, spec.parents, target
+        ));
     }
 
     // 4a. Port-condition gating (Bjorn port-match pattern), fail-closed:

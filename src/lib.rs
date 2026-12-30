@@ -8,5 +8,7 @@
 
 pub mod catalog;
 pub mod dispatch;
+pub mod engine;
 pub mod manifest;
+pub mod rewards;
 pub mod sim;
