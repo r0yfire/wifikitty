@@ -2,18 +2,28 @@
 
 # Action catalog
 
-Schema version **0** — 5 actions. Single source of truth: `actions/*.json`; consumed by the Rust core and the Python plugin SDK (ADR-0007). Risk tiers and arms per ADR-0002.
+Schema version **0** — 10 actions. Single source of truth: `actions/*.json`; consumed by the Rust core and the Python plugin SDK (ADR-0007). Risk tiers and arms per ADR-0002.
 
-| Action | Version | Risk | Arm | Parent | Timeout | Params |
-| --- | --- | --- | --- | --- | --- | --- |
-| `attack.bruteforce_ssh` | 0.1.0 | high | join_attack | attack.identify_services | 300s | host*, port*, wordlist* |
-| `attack.exfil_file` | 0.1.0 | high | exfil | attack.bruteforce_ssh | 120s | path*, max_bytes* |
-| `attack.identify_services` | 0.1.0 | low | join_attack | — | 60s | host* |
-| `capture.deauth_csa` | 0.1.0 | high | deauth | — | 30s | bssid*, channel* |
-| `capture.pmkid_quiet_assoc` | 0.1.0 | medium | assoc | — | 45s | bssid*, channel* |
+| Action | Version | Risk | Arm | Parent | Ports | Timeout | Params |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `attack.bruteforce_ftp` | 0.1.0 | high | join_attack | attack.identify_services | 21 | 300s | host*, port*, wordlist* |
+| `attack.bruteforce_smb` | 0.1.0 | high | join_attack | attack.identify_services | 445 | 300s | host*, port*, wordlist* |
+| `attack.bruteforce_ssh` | 0.1.0 | high | join_attack | attack.identify_services | 22 | 300s | host*, port*, wordlist* |
+| `attack.bruteforce_telnet` | 0.1.0 | high | join_attack | attack.identify_services | 23 | 300s | host*, port*, wordlist* |
+| `attack.exfil_file` | 0.1.0 | high | exfil | attack.bruteforce_ssh | — | 120s | host*, path*, max_bytes* |
+| `attack.identify_services` | 0.1.0 | low | join_attack | — | — | 60s | host* |
+| `attack.vuln_scan` | 0.1.0 | medium | join_attack | attack.identify_services | — | 600s | host*, profile* |
+| `capture.deauth_csa` | 0.1.0 | high | deauth | — | — | 30s | bssid*, channel* |
+| `capture.pmkid_quiet_assoc` | 0.1.0 | medium | assoc | — | — | 45s | bssid*, channel* |
+| `network.discover_hosts` | 0.1.0 | low | join_attack | — | — | 120s | cidr*, max_hosts |
 
+- **`attack.bruteforce_ftp`** — FTP credential brute force with rate-limited attempts and watchdog timeout (Bjorn ftp_connector pattern). Gated child of attack.identify_services; port condition 21 (fail-closed).
+- **`attack.bruteforce_smb`** — SMB credential brute force with rate-limited attempts and watchdog timeout (Bjorn smb_connector pattern). Gated child of attack.identify_services; port condition 445 (fail-closed).
 - **`attack.bruteforce_ssh`** — SSH credential brute force with rate-limited attempts and watchdog timeout (Ragnar _execute_with_timeout pattern). Gated child of attack.identify_services.
-- **`attack.exfil_file`** — Copy a discovered file to the loot taxonomy (data/output/data_stolen). Gated child of attack.bruteforce_ssh; requires the exfil arm (default-off).
+- **`attack.bruteforce_telnet`** — Telnet credential brute force with rate-limited attempts and watchdog timeout (Bjorn telnet_connector pattern). Gated child of attack.identify_services; port condition 23 (fail-closed). Legacy service: high risk tier justified.
+- **`attack.exfil_file`** — Copy a discovered file to the loot taxonomy (data/output/data_stolen). Gated child of attack.bruteforce_ssh (per target host); requires the exfil arm (default-off).
 - **`attack.identify_services`** — Post-join service identification: ARP-table host discovery + port scan + service probe on the joined network (Bjorn/loki pattern).
+- **`attack.vuln_scan`** — Vulnerability assessment of an identified host (Bjorn nmap_vuln_scanner pattern: scheduled, throttled scripts). Gated child of attack.identify_services; profile maps to transmit-budget tiers.
 - **`capture.deauth_csa`** — CSA-lure deauth burst: spoof beacon with channel-switch announcement to force EAPOL/PMKID material (pwnagotchi-zero technique; PMF-aware per ADR-0006).
 - **`capture.pmkid_quiet_assoc`** — Quiet association probe: hand-built minimal RSN IE (AKM PSK/SAE) association/reassociation to elicit PMKID without deauth (ProbeNpwn pattern; battery-friendly first pass).
+- **`network.discover_hosts`** — Post-join host discovery on the joined network (ARP-table + ping sweep, loki/loki-style firewall-proof pattern; Bjorn scanning.py equivalent). Produces the target inventory the attack pipeline works from.

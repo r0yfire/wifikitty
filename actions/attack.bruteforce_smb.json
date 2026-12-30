@@ -1,0 +1,17 @@
+{
+  "id": "attack.bruteforce_smb",
+  "version": "0.1.0",
+  "description": "SMB credential brute force with rate-limited attempts and watchdog timeout (Bjorn smb_connector pattern). Gated child of attack.identify_services; port condition 445 (fail-closed).",
+  "params": [
+    { "name": "host", "type": "string", "required": true, "description": "Target host" },
+    { "name": "port", "type": "int", "required": true, "min": 1, "max": 65535, "description": "SMB port" },
+    { "name": "wordlist", "type": "enum", "required": true, "enum_values": ["small", "medium"], "description": "Curated wordlist size (Zero W resource ceiling, ADR-0009)" }
+  ],
+  "returns": ["cracked", "credential"],
+  "risk_tier": "high",
+  "arm_required": "join_attack",
+  "scope_class": "host",
+  "parent": "attack.identify_services",
+  "ports": [445],
+  "timeout_s": 300
+}

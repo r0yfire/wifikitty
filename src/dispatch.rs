@@ -1,8 +1,10 @@
 //! Single validated dispatch path (ADR-0002).
 //!
 //! Order of checks — every action goes through exactly one gate:
-//! schema (params types/ranges/enums/control-chars) → arm → parent gating →
-//! scope (SSID allow/deny, RSSI floor) → rate limit → daily budget.
+//! schema (params types/ranges/enums/control-chars) → arm → parent gating
+//! (per target host) → target conditions (port-condition fail-closed, host
+//! blacklist) → retry cooldown → scope (SSID allow/deny, RSSI floor) → rate
+//! limit → daily budget.
 //!
 //! Pure functions over injectable state and an explicit clock argument, so
 //! the entire safety policy is host-testable and deterministic (no hardware,
@@ -47,6 +49,32 @@ pub struct ScopePolicy {
     pub allow_ssid: Vec<String>,
     pub deny_ssid: Vec<String>,
     pub rssi_min: Option<i16>,
+    /// Target hosts excluded from every dispatch (Bjorn ip/mac blacklist
+    /// pattern, promoted to provisioning-time policy).
+    pub deny_hosts: Vec<String>,
+}
+
+/// Outcome-aware retry cooldowns (Bjorn pattern: `failed_retry_delay` /
+/// `success_retry_delay` bookkeeping, the "battery" per (action, target)).
+/// Pure policy evaluated against the injected clock.
+#[derive(Debug, Clone)]
+pub struct RetryPolicy {
+    pub enabled: bool,
+    /// Cooldown before a failed (action, target) may be retried.
+    pub failed_cooldown_s: u64,
+    /// Optional cooldown after a success (re-attack suppression). `None`
+    /// = successful targets stay attackable (subject to rate limits).
+    pub success_cooldown_s: Option<u64>,
+}
+
+impl Default for RetryPolicy {
+    fn default() -> Self {
+        RetryPolicy {
+            enabled: true,
+            failed_cooldown_s: 600,
+            success_cooldown_s: None,
+        }
+    }
 }
 
 /// Mutable dispatch bookkeeping. Keyed per action; windows reset by the
@@ -57,16 +85,50 @@ pub struct DispatchState {
     pub rate_windows: HashMap<String, (u64, u32)>,
     /// action_id -> (day_epoch, count_today)
     pub daily_counts: HashMap<String, (u64, u32)>,
-    /// action ids that have succeeded; children check their parent here
-    /// (Bjorn parent/child gating pattern).
-    pub parent_success: HashSet<String>,
+    /// action_id -> set of targets it has succeeded on. Per-target parent
+    /// gating (Bjorn `b_parent` pattern): a child unlocks only for targets
+    /// its parent succeeded on. The empty-string target is a *global*
+    /// success — used by parents that are not host-scoped (e.g. network
+    /// scans), and by callers that do not track hosts.
+    pub parent_success: HashMap<String, HashSet<String>>,
+    /// (action_id, target) -> (succeeded, epoch_s of last outcome).
+    /// Drives retry-cooldown checks; written via note_success/note_failure.
+    pub attempts: HashMap<(String, String), (bool, u64)>,
 }
 
 impl DispatchState {
-    /// Record a successful action so gated children unlock.
-    pub fn note_success(&mut self, action_id: &str) {
-        self.parent_success.insert(action_id.to_string());
+    /// Record a successful action so gated children unlock for `target`.
+    pub fn note_success(&mut self, action_id: &str, target: &str, now_epoch_s: u64) {
+        self.parent_success
+            .entry(action_id.to_string())
+            .or_default()
+            .insert(target.to_string());
+        self.attempts.insert(
+            (action_id.to_string(), target.to_string()),
+            (true, now_epoch_s),
+        );
     }
+
+    /// Record a failed attempt so the retry cooldown applies to `target`.
+    pub fn note_failure(&mut self, action_id: &str, target: &str, now_epoch_s: u64) {
+        self.attempts.insert(
+            (action_id.to_string(), target.to_string()),
+            (false, now_epoch_s),
+        );
+    }
+
+    /// Has `parent` succeeded for `target` (or globally via the "" target)?
+    fn parent_succeeded(&self, parent: &str, target: &str) -> bool {
+        self.parent_success
+            .get(parent)
+            .is_some_and(|targets| targets.contains(target) || targets.contains(""))
+    }
+}
+
+/// Target key for per-target gating: the `host` param when present, else
+/// the global target "".
+fn target_of(params: &HashMap<String, serde_json::Value>) -> &str {
+    params.get("host").and_then(|v| v.as_str()).unwrap_or("")
 }
 
 #[derive(Debug, Clone)]
@@ -75,6 +137,9 @@ pub struct DispatchRequest<'a> {
     pub params: HashMap<String, serde_json::Value>,
     pub ssid: Option<&'a str>,
     pub rssi: Option<i16>,
+    /// Ports verified open on the target by a scan/identify pass. `None`
+    /// means unverified — actions with a port condition then fail closed.
+    pub open_ports: Option<&'a [u16]>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -91,12 +156,14 @@ impl Decision {
 
 /// The one and only gate. On [`Decision::Allowed`] the per-action rate and
 /// daily counters have been incremented; callers invoke the action and then
-/// report success via [`DispatchState::note_success`].
+/// report the outcome via [`DispatchState::note_success`] /
+/// [`DispatchState::note_failure`].
 #[allow(clippy::too_many_arguments)]
 pub fn check(
     catalog: &Catalog,
     arms: &Arms,
     scope: &ScopePolicy,
+    retry: &RetryPolicy,
     state: &mut DispatchState,
     req: DispatchRequest<'_>,
     now_epoch_s: u64,
@@ -112,6 +179,7 @@ pub fn check(
     if let Err(e) = validate_params(spec, &req.params) {
         return Decision::Denied(e);
     }
+    let target = target_of(&req.params);
 
     // 2. Arm (default-off capability arming, wifi-sapper ADR-0029 model).
     if let Some(arm) = &spec.arm_required {
@@ -123,17 +191,66 @@ pub fn check(
         }
     }
 
-    // 3. Parent gating (Bjorn b_parent pattern).
+    // 3. Parent gating (Bjorn b_parent pattern, per target host).
     if let Some(parent) = &spec.parent {
-        if !state.parent_success.contains(parent) {
+        if !state.parent_succeeded(parent, target) {
             return Decision::Denied(format!(
-                "action {} gated: parent `{}` has not succeeded",
-                spec.id, parent
+                "action {} gated: parent `{}` has not succeeded for target `{}`",
+                spec.id, parent, target
             ));
         }
     }
 
-    // 4. Scope: SSID allow/deny lists, RSSI floor.
+    // 4a. Port-condition gating (Bjorn port-match pattern), fail-closed:
+    //     an action that declares required ports only dispatches when the
+    //     target's verified open ports include at least one of them.
+    if !spec.ports.is_empty() {
+        match req.open_ports {
+            None => {
+                return Decision::Denied(format!(
+                    "action {} requires port condition {:?} but target port state is unverified (fail-closed)",
+                    spec.id, spec.ports
+                ));
+            }
+            Some(open) if !spec.ports.iter().any(|p| open.contains(p)) => {
+                return Decision::Denied(format!(
+                    "action {} port condition {:?} not met on target `{}` (open: {:?})",
+                    spec.id, spec.ports, target, open
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+
+    // 4b. Host blacklist (Bjorn ip_scan_blacklist pattern, as policy).
+    if !target.is_empty() && scope.deny_hosts.iter().any(|d| d == target) {
+        return Decision::Denied(format!("target `{target}` is blacklisted"));
+    }
+
+    // 5. Retry cooldowns (outcome-aware; Bjorn failed/success retry delays).
+    if retry.enabled {
+        if let Some((succeeded, last)) = state.attempts.get(&(spec.id.clone(), target.to_string()))
+        {
+            let cooldown = if *succeeded {
+                retry.success_cooldown_s
+            } else {
+                Some(retry.failed_cooldown_s)
+            };
+            if let Some(c) = cooldown {
+                if now_epoch_s < last.saturating_add(c) {
+                    return Decision::Denied(format!(
+                        "action {} on target `{}` in cooldown: {}s after {}",
+                        spec.id,
+                        target,
+                        c.saturating_sub(now_epoch_s.saturating_sub(*last)),
+                        if *succeeded { "success" } else { "failure" }
+                    ));
+                }
+            }
+        }
+    }
+
+    // 6. Scope: SSID allow/deny lists, RSSI floor.
     if let Some(ssid) = req.ssid {
         if !scope.allow_ssid.is_empty() && !scope.allow_ssid.iter().any(|a| a == ssid) {
             return Decision::Denied(format!("ssid `{ssid}` not in allow list"));
@@ -148,7 +265,7 @@ pub fn check(
         }
     }
 
-    // 5. Rate limit (per-minute window) + daily transmit budget.
+    // 7. Rate limit (per-minute window) + daily transmit budget.
     let minute = now_epoch_s / RATE_WINDOW_S;
     let entry = state
         .rate_windows
@@ -281,10 +398,19 @@ mod tests {
     use crate::catalog::{ActionSpec, Catalog};
     use serde_json::json;
 
+    const NOW: u64 = 1_700_000_000;
+
     fn catalog_with(action: ActionSpec) -> Catalog {
         Catalog {
             schema_version: "0".into(),
             actions: vec![action],
+        }
+    }
+
+    fn no_retry() -> RetryPolicy {
+        RetryPolicy {
+            enabled: false,
+            ..RetryPolicy::default()
         }
     }
 
@@ -307,12 +433,33 @@ mod tests {
         .expect("fixture")
     }
 
+    fn port_spec() -> ActionSpec {
+        serde_json::from_value(json!({
+            "id": "attack.bruteforce_ssh",
+            "version": "0.1.0",
+            "description": "ssh brute force",
+            "risk_tier": "high",
+            "arm_required": "join_attack",
+            "parent": "attack.identify_services",
+            "ports": [22],
+            "timeout_s": 120,
+            "params": [
+                {"name": "host", "type": "string", "required": true},
+                {"name": "port", "type": "int", "required": true, "min": 1, "max": 65535},
+                {"name": "wordlist", "type": "enum", "required": true,
+                 "enum_values": ["small", "medium"]}
+            ]
+        }))
+        .expect("fixture")
+    }
+
     fn req<'a>(params: serde_json::Value) -> DispatchRequest<'a> {
         DispatchRequest {
             action_id: "attack.bruteforce_ssh",
             params: serde_json::from_value(params).expect("params"),
             ssid: None,
             rssi: None,
+            open_ports: None,
         }
     }
 
@@ -324,14 +471,15 @@ mod tests {
     fn unarmed_action_denied() {
         let catalog = catalog_with(brute_spec());
         let mut state = DispatchState::default();
-        state.note_success("attack.identify_services");
+        state.note_success("attack.identify_services", "", NOW);
         let d = check(
             &catalog,
             &Arms::default(),
             &ScopePolicy::default(),
+            &no_retry(),
             &mut state,
             req(json!({"host": "10.0.0.5", "port": 22, "wordlist": "small"})),
-            1_700_000_000,
+            NOW,
             10,
             100,
         );
@@ -348,21 +496,24 @@ mod tests {
             &catalog,
             &armed(),
             &ScopePolicy::default(),
+            &no_retry(),
             &mut state,
             req(params.clone()),
-            1_700_000_000,
+            NOW,
             10,
             100,
         );
         assert!(!denied.is_allowed());
-        state.note_success("attack.identify_services");
+        // Global parent success ("") unlocks children for any target.
+        state.note_success("attack.identify_services", "", NOW);
         let allowed = check(
             &catalog,
             &armed(),
             &ScopePolicy::default(),
+            &no_retry(),
             &mut state,
             req(params),
-            1_700_000_001,
+            NOW + 1,
             10,
             100,
         );
@@ -370,18 +521,53 @@ mod tests {
     }
 
     #[test]
+    fn parent_gating_is_per_target() {
+        let catalog = catalog_with(brute_spec());
+        let mut state = DispatchState::default();
+        state.note_success("attack.identify_services", "10.0.0.5", NOW);
+        // Same action, different host: parent has NOT succeeded there.
+        let other = check(
+            &catalog,
+            &armed(),
+            &ScopePolicy::default(),
+            &no_retry(),
+            &mut state,
+            req(json!({"host": "10.0.0.6", "port": 22, "wordlist": "small"})),
+            NOW,
+            10,
+            100,
+        );
+        assert!(!other.is_allowed());
+        assert!(format!("{other:?}").contains("has not succeeded"));
+        // The host the parent succeeded on passes the gate.
+        let same = check(
+            &catalog,
+            &armed(),
+            &ScopePolicy::default(),
+            &no_retry(),
+            &mut state,
+            req(json!({"host": "10.0.0.5", "port": 22, "wordlist": "small"})),
+            NOW + 1,
+            10,
+            100,
+        );
+        assert!(same.is_allowed());
+    }
+
+    #[test]
     fn undeclared_param_and_control_chars_rejected() {
         let catalog = catalog_with(brute_spec());
         let mut state = DispatchState::default();
-        state.note_success("attack.identify_services");
+        state.note_success("attack.identify_services", "", NOW);
         let smuggle = check(
             &catalog,
             &armed(),
             &ScopePolicy::default(),
+            &no_retry(),
             &mut state,
             req(json!({"host": "10.0.0.5", "port": 22, "wordlist": "small",
                        "extra": "oops"})),
-            1_700_000_000,
+            NOW,
             10,
             100,
         );
@@ -391,9 +577,10 @@ mod tests {
             &catalog,
             &armed(),
             &ScopePolicy::default(),
+            &no_retry(),
             &mut state,
             req(json!({"host": "10.0.0.5\nrm -rf", "port": 22, "wordlist": "small"})),
-            1_700_000_000,
+            NOW,
             10,
             100,
         );
@@ -404,14 +591,15 @@ mod tests {
     fn range_and_enum_enforced() {
         let catalog = catalog_with(brute_spec());
         let mut state = DispatchState::default();
-        state.note_success("attack.identify_services");
+        state.note_success("attack.identify_services", "", NOW);
         let bad_port = check(
             &catalog,
             &armed(),
             &ScopePolicy::default(),
+            &no_retry(),
             &mut state,
             req(json!({"host": "h", "port": 99999, "wordlist": "small"})),
-            1_700_000_000,
+            NOW,
             10,
             100,
         );
@@ -420,9 +608,10 @@ mod tests {
             &catalog,
             &armed(),
             &ScopePolicy::default(),
+            &no_retry(),
             &mut state,
             req(json!({"host": "h", "port": 22, "wordlist": "huge"})),
-            1_700_000_000,
+            NOW,
             10,
             100,
         );
@@ -433,11 +622,12 @@ mod tests {
     fn scope_and_rssi_floor() {
         let catalog = catalog_with(brute_spec());
         let mut state = DispatchState::default();
-        state.note_success("attack.identify_services");
+        state.note_success("attack.identify_services", "", NOW);
         let scope = ScopePolicy {
             allow_ssid: vec!["home".into()],
             deny_ssid: vec![],
             rssi_min: Some(-70),
+            deny_hosts: vec![],
         };
         let mut r = req(json!({"host": "h", "port": 22, "wordlist": "small"}));
         r.ssid = Some("work");
@@ -445,6 +635,7 @@ mod tests {
             &catalog,
             &armed(),
             &scope,
+            &no_retry(),
             &mut state,
             r.clone(),
             0,
@@ -454,14 +645,25 @@ mod tests {
         .is_allowed());
         r.ssid = Some("home");
         r.rssi = Some(-80);
-        assert!(!check(&catalog, &armed(), &scope, &mut state, r, 0, 10, 100).is_allowed());
+        assert!(!check(
+            &catalog,
+            &armed(),
+            &scope,
+            &no_retry(),
+            &mut state,
+            r,
+            0,
+            10,
+            100
+        )
+        .is_allowed());
     }
 
     #[test]
     fn rate_limit_and_daily_budget() {
         let catalog = catalog_with(brute_spec());
         let mut state = DispatchState::default();
-        state.note_success("attack.identify_services");
+        state.note_success("attack.identify_services", "", NOW);
         let params = json!({"host": "h", "port": 22, "wordlist": "small"});
         // Limit is 2/min: the first two calls are allowed...
         for i in 0..2u64 {
@@ -469,9 +671,10 @@ mod tests {
                 &catalog,
                 &armed(),
                 &ScopePolicy::default(),
+                &no_retry(),
                 &mut state,
                 req(params.clone()),
-                1_700_000_000 + i,
+                NOW + i,
                 2,
                 100,
             );
@@ -482,13 +685,166 @@ mod tests {
             &catalog,
             &armed(),
             &ScopePolicy::default(),
+            &no_retry(),
             &mut state,
             req(params),
-            1_700_000_003,
+            NOW + 3,
             2,
             100,
         );
         assert!(!d.is_allowed());
         assert!(format!("{d:?}").contains("rate limit"));
+    }
+
+    #[test]
+    fn port_condition_fail_closed() {
+        let catalog = catalog_with(port_spec());
+        let mut state = DispatchState::default();
+        state.note_success("attack.identify_services", "", NOW);
+        // Unverified port state: fail closed.
+        let unverified = check(
+            &catalog,
+            &armed(),
+            &ScopePolicy::default(),
+            &no_retry(),
+            &mut state,
+            req(json!({"host": "h", "port": 22, "wordlist": "small"})),
+            NOW,
+            10,
+            100,
+        );
+        assert!(!unverified.is_allowed());
+        assert!(format!("{unverified:?}").contains("fail-closed"));
+        // Verified ports without 22: denied (Bjorn port-match semantics).
+        let closed = {
+            let mut r = req(json!({"host": "h", "port": 22, "wordlist": "small"}));
+            r.open_ports = Some(&[80, 443]);
+            check(
+                &catalog,
+                &armed(),
+                &ScopePolicy::default(),
+                &no_retry(),
+                &mut state,
+                r,
+                NOW + 1,
+                10,
+                100,
+            )
+        };
+        assert!(!closed.is_allowed());
+        assert!(format!("{closed:?}").contains("port condition"));
+        // Verified open 22: allowed.
+        let open = {
+            let mut r = req(json!({"host": "h", "port": 22, "wordlist": "small"}));
+            r.open_ports = Some(&[22, 80]);
+            check(
+                &catalog,
+                &armed(),
+                &ScopePolicy::default(),
+                &no_retry(),
+                &mut state,
+                r,
+                NOW + 2,
+                10,
+                100,
+            )
+        };
+        assert!(open.is_allowed());
+    }
+
+    #[test]
+    fn blacklist_denies_target() {
+        let catalog = catalog_with(brute_spec());
+        let mut state = DispatchState::default();
+        state.note_success("attack.identify_services", "", NOW);
+        let scope = ScopePolicy {
+            deny_hosts: vec!["10.0.0.9".into()],
+            ..ScopePolicy::default()
+        };
+        let d = check(
+            &catalog,
+            &armed(),
+            &scope,
+            &no_retry(),
+            &mut state,
+            req(json!({"host": "10.0.0.9", "port": 22, "wordlist": "small"})),
+            NOW,
+            10,
+            100,
+        );
+        assert!(!d.is_allowed());
+        assert!(format!("{d:?}").contains("blacklisted"));
+    }
+
+    #[test]
+    fn retry_cooldown_after_failure() {
+        let catalog = catalog_with(brute_spec());
+        let mut state = DispatchState::default();
+        state.note_success("attack.identify_services", "", NOW);
+        let params = json!({"host": "h", "port": 22, "wordlist": "small"});
+        let retry = RetryPolicy::default(); // enabled, 600s failed cooldown
+        state.note_failure("attack.bruteforce_ssh", "h", NOW);
+        let immediate = check(
+            &catalog,
+            &armed(),
+            &ScopePolicy::default(),
+            &retry,
+            &mut state,
+            req(params.clone()),
+            NOW + 599,
+            10,
+            100,
+        );
+        assert!(!immediate.is_allowed());
+        assert!(format!("{immediate:?}").contains("cooldown"));
+        let after = check(
+            &catalog,
+            &armed(),
+            &ScopePolicy::default(),
+            &retry,
+            &mut state,
+            req(params),
+            NOW + 600,
+            10,
+            100,
+        );
+        assert!(after.is_allowed());
+    }
+
+    #[test]
+    fn success_cooldown_when_configured() {
+        let catalog = catalog_with(brute_spec());
+        let mut state = DispatchState::default();
+        state.note_success("attack.identify_services", "", NOW);
+        let retry = RetryPolicy {
+            success_cooldown_s: Some(900),
+            ..RetryPolicy::default()
+        };
+        state.note_success("attack.bruteforce_ssh", "h", NOW);
+        let d = check(
+            &catalog,
+            &armed(),
+            &ScopePolicy::default(),
+            &retry,
+            &mut state,
+            req(json!({"host": "h", "port": 22, "wordlist": "small"})),
+            NOW + 899,
+            10,
+            100,
+        );
+        assert!(!d.is_allowed());
+        assert!(format!("{d:?}").contains("cooldown"));
+        let later = check(
+            &catalog,
+            &armed(),
+            &ScopePolicy::default(),
+            &retry,
+            &mut state,
+            req(json!({"host": "h", "port": 22, "wordlist": "small"})),
+            NOW + 900,
+            10,
+            100,
+        );
+        assert!(later.is_allowed());
     }
 }

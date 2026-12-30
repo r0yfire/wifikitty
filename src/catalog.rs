@@ -64,9 +64,15 @@ pub struct ActionSpec {
     pub arm_required: Option<String>,
     #[serde(default)]
     pub scope_class: String,
-    /// Parent action whose success unlocks this child (Bjorn gating pattern).
+    /// Parent action whose success unlocks this child (Bjorn gating pattern,
+    /// tracked per target host).
     #[serde(default)]
     pub parent: Option<String>,
+    /// Port-condition gating (Bjorn port-match): dispatch only when at least
+    /// one listed port is verified open on the target. Empty = no condition;
+    /// unverified port state is a denial (fail-closed).
+    #[serde(default)]
+    pub ports: Vec<u16>,
     #[serde(default = "default_timeout_s")]
     pub timeout_s: u64,
 }
@@ -101,6 +107,15 @@ impl ActionSpec {
                 "action {} timeout_s {} out of range (1..=3600)",
                 self.id, self.timeout_s
             ));
+        }
+        let mut seen_ports: HashSet<u16> = HashSet::new();
+        for p in &self.ports {
+            if *p == 0 {
+                return Err(format!("action {} has port condition 0", self.id));
+            }
+            if !seen_ports.insert(*p) {
+                return Err(format!("action {} has duplicate port {}", self.id, p));
+            }
         }
         let mut seen: HashSet<&str> = HashSet::new();
         for p in &self.params {

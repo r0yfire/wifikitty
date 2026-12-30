@@ -1,0 +1,15 @@
+{
+  "id": "attack.vuln_scan",
+  "version": "0.1.0",
+  "description": "Vulnerability assessment of an identified host (Bjorn nmap_vuln_scanner pattern: scheduled, throttled scripts). Gated child of attack.identify_services; profile maps to transmit-budget tiers.",
+  "params": [
+    { "name": "host", "type": "string", "required": true, "description": "Target host" },
+    { "name": "profile", "type": "enum", "required": true, "enum_values": ["quick", "deep"], "description": "Transmit-budget tier: quick = throttled top-scripts, deep = full vuln set (battery-aware)" }
+  ],
+  "returns": ["findings"],
+  "risk_tier": "medium",
+  "arm_required": "join_attack",
+  "scope_class": "host",
+  "parent": "attack.identify_services",
+  "timeout_s": 600
+}

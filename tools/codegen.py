@@ -48,6 +48,7 @@ ACTION_KEYS = {
     "arm_required",
     "scope_class",
     "parent",
+    "ports",
     "timeout_s",
 }
 PARAM_KEYS = {"name", "type", "required", "min", "max", "enum_values", "description"}
@@ -134,6 +135,16 @@ def validate_action(raw: Any, source: str) -> dict[str, Any]:
         if value is not None and not isinstance(value, str):
             fail(f"{source}: {key} must be a string or null")
 
+    ports_raw = raw.get("ports", [])
+    if not isinstance(ports_raw, list) or not all(
+        isinstance(p, int) and not isinstance(p, bool) and 1 <= p <= 65535
+        for p in ports_raw
+    ):
+        fail(f"{source}: ports must be a list of ints in 1..=65535")
+    ports = list(ports_raw)
+    if len(set(ports)) != len(ports):
+        fail(f"{source}: duplicate entries in ports")
+
     return {
         "id": action_id,
         "version": version,
@@ -144,6 +155,7 @@ def validate_action(raw: Any, source: str) -> dict[str, Any]:
         "arm_required": raw.get("arm_required"),
         "scope_class": raw.get("scope_class", ""),
         "parent": raw.get("parent"),
+        "ports": ports,
         "timeout_s": timeout,
     }
 
@@ -187,17 +199,18 @@ def render_docs(catalog: dict[str, Any]) -> str:
         "`actions/*.json`; consumed by the Rust core and the Python plugin "
         "SDK (ADR-0007). Risk tiers and arms per ADR-0002.",
         "",
-        "| Action | Version | Risk | Arm | Parent | Timeout | Params |",
-        "| --- | --- | --- | --- | --- | --- | --- |",
+        "| Action | Version | Risk | Arm | Parent | Ports | Timeout | Params |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     for spec in catalog["actions"]:
         params = ", ".join(
             p["name"] + ("*" if p["required"] else "") for p in spec["params"]
         ) or "—"
+        ports = ", ".join(str(p) for p in spec.get("ports", [])) or "—"
         lines.append(
             f"| `{spec['id']}` | {spec['version']} | {spec['risk_tier']} "
             f"| {spec['arm_required'] or '—'} | {spec['parent'] or '—'} "
-            f"| {spec['timeout_s']}s | {params} |"
+            f"| {ports} | {spec['timeout_s']}s | {params} |"
         )
     lines.append("")
     for spec in catalog["actions"]:

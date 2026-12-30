@@ -50,7 +50,12 @@
     },
     "parent": {
       "type": ["string", "null"],
-      "description": "Action id whose success unlocks this child (Bjorn b_parent gating)."
+      "description": "Action id whose success unlocks this child (Bjorn b_parent gating, tracked per target host)."
+    },
+    "ports": {
+      "type": "array",
+      "items": { "type": "integer", "minimum": 1, "maximum": 65535 },
+      "description": "Port-condition gating (Bjorn port-match pattern): the action only dispatches when at least one listed port is verified open on the target. Empty/absent = no condition. Fail-closed at dispatch when port state is unverified."
     },
     "timeout_s": {
       "type": "integer",

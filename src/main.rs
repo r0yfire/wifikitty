@@ -19,8 +19,8 @@ fn cmd_validate() -> ExitCode {
             );
             for a in &catalog.actions {
                 println!(
-                    "  {} v{} risk={:?} arm={:?} parent={:?} timeout={}s",
-                    a.id, a.version, a.risk_tier, a.arm_required, a.parent, a.timeout_s
+                    "  {} v{} risk={:?} arm={:?} parent={:?} ports={:?} timeout={}s",
+                    a.id, a.version, a.risk_tier, a.arm_required, a.parent, a.ports, a.timeout_s
                 );
             }
             ExitCode::SUCCESS
@@ -54,10 +54,30 @@ fn cmd_sim() -> ExitCode {
                     .count_state(wifikitty::manifest::ManifestState::Cracked),
                 out.total_xp
             );
-            ExitCode::SUCCESS
         }
         Err(e) => {
             eprintln!("sim failed: {e}");
+            return ExitCode::FAILURE;
+        }
+    }
+    // Post-join parity hunt (docs/bjorn-parity.md): discover → identify →
+    // vuln → brute-force → exfil, every gate exercised, zero hardware.
+    match sim::run_parity_demo(&catalog) {
+        Ok(out) => {
+            for event in &out.events {
+                let line = serde_json::to_string(event).expect("event serialization");
+                println!("{line}");
+            }
+            eprintln!(
+                "parity ok: cracked={} loot={} xp={}",
+                out.cracked_services.len(),
+                out.loot.len(),
+                out.total_xp
+            );
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("parity hunt failed: {e}");
             ExitCode::FAILURE
         }
     }

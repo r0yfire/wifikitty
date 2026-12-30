@@ -1,0 +1,14 @@
+{
+  "id": "network.discover_hosts",
+  "version": "0.1.0",
+  "description": "Post-join host discovery on the joined network (ARP-table + ping sweep, loki/loki-style firewall-proof pattern; Bjorn scanning.py equivalent). Produces the target inventory the attack pipeline works from.",
+  "params": [
+    { "name": "cidr", "type": "string", "required": true, "description": "Subnet to sweep, e.g. 10.0.0.0/24" },
+    { "name": "max_hosts", "type": "int", "required": false, "min": 1, "max": 4096, "description": "Inventory cap per sweep (battery/resource ceiling)" }
+  ],
+  "returns": ["hosts"],
+  "risk_tier": "low",
+  "arm_required": "join_attack",
+  "scope_class": "network",
+  "timeout_s": 120
+}

@@ -43,6 +43,9 @@ class ActionSpec:
     arm_required: str | None
     scope_class: str
     parent: str | None
+    #: Port-condition gating (Bjorn port-match): empty = no condition;
+    #: dispatch fails closed when the target's port state is unverified.
+    ports: tuple[int, ...]
     timeout_s: int
 
 
@@ -82,6 +85,7 @@ def _parse_action(raw: Any) -> ActionSpec:
         arm_required=raw.get("arm_required"),
         scope_class=str(raw.get("scope_class", "")),
         parent=raw.get("parent"),
+        ports=tuple(int(p) for p in raw.get("ports") or ()),
         timeout_s=int(raw.get("timeout_s", 30)),
     )
 

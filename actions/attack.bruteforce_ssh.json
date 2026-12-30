@@ -12,5 +12,6 @@
   "arm_required": "join_attack",
   "scope_class": "host",
   "parent": "attack.identify_services",
+  "ports": [22],
   "timeout_s": 300
 }
