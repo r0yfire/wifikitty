@@ -315,6 +315,121 @@ pub fn provision_join(config: &ProvisionConfig, supervisor: &mut crate::join::Jo
     }
 }
 
+/// The portal's submission shape (§8.6): what the captive portal hands
+/// the core when the operator saves the form. The device maps HTTP
+/// form fields onto this (the binding); the core folds it into the
+/// book — fail-closed, never guessed: unknown preset names, empty
+/// SSIDs, open/closed contradictions and unknown arms all die in
+/// [`ProvisionConfig::validate`] before anything lands on disk.
+///
+/// `arms` is always the EFFECTIVE set as submitted — the portal
+/// prefills the toggles from the selected preset, and the operator's
+/// final checkbox state is what governs (`preset` is provenance for
+/// the UI, never policy).
+#[derive(Debug, Clone, Default)]
+pub struct PortalSubmission {
+    /// (ssid, credential, open) triples, in join-priority order.
+    pub wifi: Vec<(String, String, bool)>,
+    pub crack_backend_key: Option<String>,
+    pub webhook_url: Option<String>,
+    /// Portal preset name ("passive_only" | "home_lab" | "field_day");
+    /// `None` = no preset selected (the toggles alone govern).
+    pub preset: Option<String>,
+    /// Arm toggle checkboxes the operator armed.
+    pub arms: Vec<String>,
+}
+
+impl PortalSubmission {
+    /// Fold the submission into the book. The preset name fails closed
+    /// (unknown → error, never silently dropped); the result validates
+    /// (§8.6) — what comes out is exactly what gets stored owner-only.
+    pub fn to_config(&self) -> Result<ProvisionConfig, String> {
+        let preset = match &self.preset {
+            Some(name) => {
+                Some(Preset::from_name(name).ok_or_else(|| format!("unknown preset {name:?}"))?)
+            }
+            None => None,
+        };
+        let config = ProvisionConfig {
+            wifi: self
+                .wifi
+                .iter()
+                .map(|(ssid, credential, open)| SavedNetwork {
+                    ssid: ssid.clone(),
+                    credential: credential.clone(),
+                    open: *open,
+                })
+                .collect(),
+            crack_backend_key: self.crack_backend_key.clone(),
+            webhook_url: self.webhook_url.clone(),
+            preset,
+            arms: self.arms.clone(),
+            reward_weights: None,
+            pet_policy: None,
+            comment_policy: None,
+        };
+        config.validate()?;
+        Ok(config)
+    }
+}
+
+/// Render the captive portal's provisioning page (§8.6). Pure +
+/// deterministic — the device serves it over the portal AP; host
+/// tests pin the contract: every arm toggle with its plain-language
+/// warning, every preset with its warning, and which SSIDs are
+/// already saved — NAMES only, never credentials. The page must not
+/// echo the book's secrets back (the input type itself proves it:
+/// [`SavedNetwork`] SSIDs are all the renderer ever sees).
+pub fn render_portal_page(saved_ssids: &[&str]) -> String {
+    let mut html = String::new();
+    html.push_str("<!doctype html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><title>wifikitty provisioning</title></head>\n<body>\n");
+    html.push_str("<h1>wifikitty provisioning</h1>\n");
+    if !saved_ssids.is_empty() {
+        html.push_str("<p>Saved networks: ");
+        for (i, ssid) in saved_ssids.iter().enumerate() {
+            if i > 0 {
+                html.push_str(", ");
+            }
+            html.push_str(ssid);
+        }
+        html.push_str("</p>\n");
+    }
+    html.push_str("<form method=\"post\" action=\"/provision\">\n");
+    // Wifi rows (§8.6: set wifi creds; open is an explicit choice).
+    html.push_str("<fieldset><legend>wifi networks</legend>\n");
+    html.push_str("<label>ssid <input name=\"ssid\" maxlength=\"32\"></label>\n");
+    html.push_str("<label>credential <input name=\"credential\" type=\"password\"></label>\n");
+    html.push_str("<label><input type=\"checkbox\" name=\"open\"> open network</label>\n");
+    html.push_str("</fieldset>\n");
+    // Presets (§8.6): each with its plain-language warning.
+    html.push_str("<fieldset><legend>presets</legend>\n");
+    for preset in [Preset::PassiveOnly, Preset::HomeLab, Preset::FieldDay] {
+        html.push_str(&format!(
+            "<label><input type=\"radio\" name=\"preset\" value=\"{}\"> {}</label><p>{}</p>\n",
+            preset.name(),
+            preset.name(),
+            preset.warning()
+        ));
+    }
+    html.push_str("</fieldset>\n");
+    // Arm toggles (§8.6, ADR-0002): default-off, each with its warning.
+    html.push_str("<fieldset><legend>capability arms (default off)</legend>\n");
+    for arm in KNOWN_ARMS {
+        let warning = arm_warning(arm).unwrap_or("");
+        html.push_str(&format!(
+            "<label><input type=\"checkbox\" name=\"arm\" value=\"{arm}\"> {arm}</label><p>{warning}</p>\n"
+        ));
+    }
+    html.push_str("</fieldset>\n");
+    // Crack-backend key + webhook (§8.6).
+    html.push_str(
+        "<label>crack backend key <input name=\"crack_backend_key\" type=\"password\"></label>\n",
+    );
+    html.push_str("<label>webhook url <input name=\"webhook_url\" type=\"url\"></label>\n");
+    html.push_str("<button type=\"submit\">save</button>\n</form>\n</body>\n</html>\n");
+    html
+}
+
 /// The identity-only webhook payload (§8.6 "identity-only webhooks" —
 /// §11 item 7). The type has exactly three identity fields — event
 /// kind, subject identity, safe detail — so it STRUCTURALLY cannot
@@ -628,6 +743,98 @@ mod tests {
     fn saved_ssids_are_ssid_only_in_priority_order() {
         let config = valid_config();
         assert_eq!(config.saved_ssids(), vec!["mesh-home", "cafe-guest"]);
+    }
+
+    /// The portal→book seam (§8.6): a submission folds into a valid
+    /// book (preset = provenance, toggles = effective arms), unknown
+    /// preset names fail closed, and the folded config survives the
+    /// owner-only store round-trip byte-for-byte.
+    #[test]
+    fn portal_submission_folds_into_a_valid_book() {
+        let submission = PortalSubmission {
+            wifi: vec![
+                ("mesh-home".to_string(), "pw-mesh-home".to_string(), false),
+                ("cafe-guest".to_string(), String::new(), true),
+            ],
+            crack_backend_key: Some("wpa-sec-key".into()),
+            webhook_url: Some("https://example.invalid/hook".into()),
+            preset: Some("home_lab".into()),
+            arms: Preset::HomeLab.arms(),
+        };
+        let config = submission.to_config().expect("valid submission");
+        assert_eq!(config.preset, Some(Preset::HomeLab));
+        assert_eq!(config.saved_ssids(), vec!["mesh-home", "cafe-guest"]);
+        assert!(config.to_arms().is_armed("deauth"));
+        assert!(
+            !config.to_arms().is_armed("exfil"),
+            "toggles govern, not the preset label"
+        );
+
+        // Unknown preset names fail closed — never silently dropped.
+        let bad = PortalSubmission {
+            preset: Some("turbo".into()),
+            ..Default::default()
+        };
+        let err = bad.to_config().expect_err("unknown preset");
+        assert!(err.contains("unknown preset"), "{err}");
+
+        // No preset + no toggles = the default-off baseline (valid).
+        let bare = PortalSubmission::default();
+        let config = bare.to_config().expect("empty submission");
+        assert_eq!(config.preset, None);
+        assert!(config.arms.is_empty());
+
+        // The folded book survives the owner-only store round-trip.
+        let root = std::env::temp_dir().join(format!(
+            "wifikitty-provision-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let store = crate::state_store::StateStore::new(&root);
+        store.save_provision(&config).expect("save");
+        assert_eq!(
+            store.load_provision().expect("load").as_ref(),
+            Some(&config)
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// The portal page contract (§8.6): every arm toggle + warning,
+    /// every preset + warning, saved SSID NAMES — and never a
+    /// credential: the page is rendered from SSIDs only, so the
+    /// book's secrets structurally cannot echo back.
+    #[test]
+    fn portal_page_is_identity_only() {
+        let config = valid_config(); // carries pw-mesh-home + wpa-sec-key
+        let page = render_portal_page(&config.saved_ssids());
+        // The form carries the full vocabulary, each with its warning.
+        for arm in KNOWN_ARMS {
+            assert!(page.contains(&format!("value=\"{arm}\"")), "toggle {arm}");
+            let warning = arm_warning(arm).expect("warning");
+            assert!(page.contains(warning), "warning for {arm}");
+        }
+        for preset in [Preset::PassiveOnly, Preset::HomeLab, Preset::FieldDay] {
+            assert!(page.contains(&format!("value=\"{}\"", preset.name())));
+            assert!(
+                page.contains(preset.warning()),
+                "warning for {}",
+                preset.name()
+            );
+        }
+        // Saved networks are shown by name...
+        assert!(page.contains("mesh-home") && page.contains("cafe-guest"));
+        // ...and the page never echoes the book's secrets.
+        assert!(
+            !page.contains("pw-mesh-home"),
+            "the credential must not appear on the page"
+        );
+        assert!(
+            !page.contains("wpa-sec-key"),
+            "the backend key must not appear"
+        );
     }
 
     /// §8.6 first-boot contract (the provisioning→join seam): a book

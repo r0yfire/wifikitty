@@ -15,6 +15,9 @@
 //!                      never silent (offline template floor), e-ink
 //!                      face renders with pause-reasons, pet state
 //!                      survives a mid-hysteresis simulated reboot
+//! `wifikitty provision` §9-M5 exit: the §8.6 provisioning portal —
+//!                      first-boot portal, owner-only book, saved-book
+//!                      STA join, identity-only webhook + status doc
 //! `wifikitty validate` load + validate the generated action catalog
 //! `wifikitty help`     usage
 
@@ -36,9 +39,13 @@ use wifikitty::loot::{
 };
 use wifikitty::manifest::ManifestState;
 use wifikitty::pet::{Mood, PetPersona, PetPolicy};
+use wifikitty::provision::{
+    provision_join, render_portal_page, PortalSubmission, Preset, ProvisionConfig, WebhookPayload,
+};
 use wifikitty::rewards::{RewardLedger, RewardWeights, XP_PER_CRACK};
 use wifikitty::sim::{self, FakeRadioDriver};
 use wifikitty::state_store::store_at;
+use wifikitty::status::{render_status_page, StatusDoc};
 
 fn cmd_validate() -> ExitCode {
     match Catalog::load_generated() {
@@ -1242,6 +1249,225 @@ fn cmd_pet() -> ExitCode {
 /// §8.8 durability, then "reboots" (resumes from disk) and continues
 /// without double-counting. Zero surfaces attached throughout: the exit
 /// criterion is that the engine passes with no display/UI consumers.
+/// §9-M5 host-side exit demo: the §8.6 provisioning portal + the web/
+/// maintenance UI contract.
+///
+/// The buttonless device's provisioning flow, end to end on the host:
+/// phase 0 proves the first-boot contract (an empty book raises the
+/// captive portal — audible, nothing joins); phase 1 folds an operator
+/// portal submission (wifi networks, home-lab preset, arm toggles)
+/// into the book, fail-closed, and persists it owner-only (0600/0700,
+/// §11 item 7) with a byte-for-byte round-trip; phase 2 proves the
+/// saved book suppresses the portal and joins the strongest saved
+/// network over STA; phase 3 exercises the operator surfaces — the
+/// identity-only webhook projection (exactly three keys, so it
+/// structurally cannot carry a credential) and the maintenance status
+/// doc/page, which never echo the book's secrets. Every check below is
+/// exit evidence; any mismatch fails.
+fn cmd_provision() -> ExitCode {
+    let fail = |msg: String| -> ExitCode {
+        eprintln!("provision failed: {msg}");
+        ExitCode::FAILURE
+    };
+    // §8.8 layout under one data root (the demo sandbox: deterministic
+    // and idempotent, like the other demos).
+    let root = std::path::PathBuf::from("target/provision-demo");
+    let _ = std::fs::remove_dir_all(&root);
+    let store = store_at(&root);
+
+    // --- Phase 0 — first boot: no book → the captive portal rises. ---
+    match store.load_provision() {
+        Ok(None) => {}
+        Ok(Some(_)) => return fail("first boot found a book".into()),
+        Err(e) => return fail(format!("first boot load: {e}")),
+    }
+    let empty = ProvisionConfig::default();
+    let mut joiner = JoinSupervisor::new();
+    provision_join(&empty, &mut joiner);
+    let mut view = sim::DemoJoinView::new();
+    let mut bus = EventBus::new();
+    if let Err(e) = joiner.sync(&mut view, &mut bus) {
+        return fail(format!("first-boot sync: {e}"));
+    }
+    if !view.portal || !view.join_calls.is_empty() {
+        return fail(format!(
+            "first boot must portal, not join (portal={} joins={:?})",
+            view.portal, view.join_calls
+        ));
+    }
+    if !bus
+        .events()
+        .iter()
+        .any(|e| matches!(e, EngineEvent::PortalActivated { .. }))
+    {
+        return fail("the first-boot portal rise is not audible".into());
+    }
+
+    // --- Phase 1 — portal submission folds into the book, owner-only. ---
+    let submission = PortalSubmission {
+        wifi: vec![
+            (
+                sim::DEMO_JOIN_SSID.to_string(),
+                "pw-mesh-home".to_string(),
+                false,
+            ),
+            ("neighbor-guest".to_string(), String::new(), true),
+        ],
+        crack_backend_key: Some("wpa-sec-key".to_string()),
+        webhook_url: Some("https://example.invalid/hook".to_string()),
+        preset: Some("home_lab".to_string()),
+        arms: Preset::HomeLab.arms(),
+    };
+    let config = match submission.to_config() {
+        Ok(c) => c,
+        Err(e) => return fail(format!("submission invalid: {e}")),
+    };
+    if config.saved_ssids() != vec![sim::DEMO_JOIN_SSID, "neighbor-guest"] {
+        return fail("submission lost join priority".into());
+    }
+    if let Err(e) = store.save_provision(&config) {
+        return fail(format!("save: {e}"));
+    }
+    // §11 item 7: the credential-bearing book is owner-only at rest.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let file_mode = std::fs::metadata(store.provision_path())
+            .expect("meta")
+            .mode()
+            & 0o777;
+        let dir_mode = std::fs::metadata(root.join("state")).expect("meta").mode() & 0o777;
+        if file_mode != 0o600 || dir_mode != 0o700 {
+            return fail(format!(
+                "provision book not owner-only (file={:o} dir={:o})",
+                file_mode, dir_mode
+            ));
+        }
+    }
+    match store.load_provision() {
+        Ok(Some(back)) if back == config => {}
+        Ok(other) => return fail(format!("book does not round-trip: {other:?}")),
+        Err(e) => return fail(format!("reload: {e}")),
+    }
+
+    // --- Phase 2 — the saved book suppresses the portal; STA joins. ---
+    let mut joiner2 = JoinSupervisor::new();
+    provision_join(&config, &mut joiner2);
+    let mut view2 = sim::DemoJoinView::new();
+    let mut bus2 = EventBus::new();
+    // The JoinLedger folds this run's join events into the gate state
+    // the status doc reports (same discipline as the lab demo).
+    let join_ledger = Arc::new(Mutex::new(JoinLedger::default()));
+    {
+        let sink = join_ledger.clone();
+        bus2.subscribe(move |event: &EngineEvent| {
+            sink.lock().expect("join ledger").consume(event);
+        });
+    }
+    if let Err(e) = joiner2.sync(&mut view2, &mut bus2) {
+        return fail(format!("provisioned sync: {e}"));
+    }
+    if view2.connected.as_deref() != Some(sim::DEMO_JOIN_SSID) {
+        return fail(format!(
+            "saved book did not join (connected={:?})",
+            view2.connected
+        ));
+    }
+    if view2.portal
+        || bus2
+            .events()
+            .iter()
+            .any(|e| matches!(e, EngineEvent::PortalActivated { .. }))
+    {
+        return fail("the saved book must suppress the portal".into());
+    }
+    let join_state = join_ledger.lock().expect("join ledger").state().clone();
+    if !join_state.is_joined() {
+        return fail("the join fold never opened the gate".into());
+    }
+
+    // --- Phase 3 — operator surfaces: identity-only webhook + status. ---
+    // The webhook payload is exactly three identity keys — a credential
+    // has nowhere to land, whatever the source event carries.
+    let crack = bus2
+        .events()
+        .iter()
+        .find(|e| matches!(e, EngineEvent::JoinSucceeded { .. }))
+        .expect("join event");
+    let payload = match WebhookPayload::from_event(crack) {
+        Some(p) => p,
+        None => return fail("the join is not webhook-worthy".into()),
+    };
+    let payload_json = serde_json::to_value(&payload).expect("payload json");
+    let mut keys: Vec<&str> = payload_json
+        .as_object()
+        .expect("object")
+        .keys()
+        .map(|k| k.as_str())
+        .collect();
+    keys.sort_unstable();
+    if keys != ["detail", "event", "subject"] || payload.subject != sim::DEMO_JOIN_SSID {
+        return fail(format!("webhook payload not identity-only (keys={keys:?})"));
+    }
+
+    // The maintenance UI contract: the status doc projects the books
+    // and NEVER echoes the provision book's secrets (§8.6 hygiene).
+    let persona = PetPersona {
+        policy: config.pet_policy_or_default(),
+        weights: config.reward_weights_or_default(),
+        ..Default::default()
+    };
+    for ev in bus.events().iter().chain(bus2.events()) {
+        if let Err(e) = store.audit(ev) {
+            return fail(format!("audit: {e}"));
+        }
+    }
+    let doc = match StatusDoc::collect(&store, &join_state, &persona.state, 10) {
+        Ok(d) => d,
+        Err(e) => return fail(format!("status collect: {e}")),
+    };
+    let status_json = doc.to_json().expect("status json");
+    let page = render_status_page(&doc);
+    let portal_page = render_portal_page(&config.saved_ssids());
+    for secret in ["pw-mesh-home", "wpa-sec-key", "example.invalid"] {
+        for surface in [&status_json, &page, &portal_page] {
+            if surface.contains(secret) {
+                return fail(format!("a served surface leaked {secret:?}"));
+            }
+        }
+    }
+    if !doc.joined || !doc.provisioned || doc.audit_tail.is_empty() {
+        return fail(format!("status doc wrong ({doc:?})"));
+    }
+    // The portal page shows saved SSIDs by name — and the arm/preset
+    // vocabulary with its warnings (checked structurally in tests).
+    if !portal_page.contains(sim::DEMO_JOIN_SSID) {
+        return fail("the portal page hides saved networks".into());
+    }
+
+    // stdout JSONL surface: this run's event stream + the served docs.
+    for event in bus.events().iter().chain(bus2.events()) {
+        let line = serde_json::to_string(event).expect("event serialization");
+        println!("{line}");
+    }
+    println!(
+        "{{\"webhook\":{}}}",
+        serde_json::to_string(&payload).expect("payload serialization")
+    );
+    println!(
+        "{{\"status\":{}}}",
+        serde_json::to_string(&doc).expect("doc serialization")
+    );
+
+    eprintln!(
+        "provision ok: first_boot_portal=yes saved={} arms={} joined={} owner_only=yes webhook_keys=3 status=identity_only",
+        config.saved_ssids().len(),
+        config.arms.len(),
+        sim::DEMO_JOIN_SSID
+    );
+    ExitCode::SUCCESS
+}
+
 fn cmd_capture() -> ExitCode {
     let fail = |msg: String| -> ExitCode {
         eprintln!("capture failed: {msg}");
@@ -1547,9 +1773,12 @@ fn main() -> ExitCode {
         Some("engine") => cmd_engine(),
         Some("lab") => cmd_lab(),
         Some("pet") => cmd_pet(),
+        Some("provision") => cmd_provision(),
         Some("validate") => cmd_validate(),
         Some("help") | Some("-h") | Some("--help") => {
-            println!("usage: wifikitty [sim|capture|reward|engine|lab|pet|validate|help]");
+            println!(
+                "usage: wifikitty [sim|capture|reward|engine|lab|pet|provision|validate|help]"
+            );
             ExitCode::SUCCESS
         }
         Some(other) => {

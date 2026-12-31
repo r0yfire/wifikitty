@@ -507,6 +507,28 @@ impl StateStore {
         std::fs::write(&path, lines.join("\n") + "\n").map_err(|e| format!("audit write: {e}"))
     }
 
+    /// The last `n` audit-ring lines, oldest first (the maintenance
+    /// UI's tail view — §9-M5). Lines are redacted ON DISK (§8.6), so
+    /// the tail is safe to serve as-is. A malformed line violates the
+    /// ring's contract and fails closed (the UI shows an error, never
+    /// a guessed log).
+    pub fn audit_tail(&self, n: usize) -> Result<Vec<serde_json::Value>, String> {
+        let path = self.audit_path();
+        if !path.exists() {
+            return Ok(Vec::new());
+        }
+        let raw = std::fs::read_to_string(&path).map_err(|e| format!("audit read: {e}"))?;
+        let lines: Vec<&str> = raw.lines().filter(|l| !l.is_empty()).collect();
+        let tail = if lines.len() > n {
+            &lines[lines.len() - n..]
+        } else {
+            &lines[..]
+        };
+        tail.iter()
+            .map(|l| serde_json::from_str(l).map_err(|e| format!("audit tail parse: {e}")))
+            .collect()
+    }
+
     /// Audit-ring line count (durable, post-eviction).
     pub fn audit_len(&self) -> Result<usize, String> {
         let path = self.audit_path();
