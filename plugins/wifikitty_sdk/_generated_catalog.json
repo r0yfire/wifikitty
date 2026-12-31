@@ -456,6 +456,50 @@
       "timeout_s": 30
     },
     {
+      "id": "capture.passive",
+      "version": "0.1.0",
+      "description": "Passive channel dwell: receive-only listen for beacons, probe responses, and overheard EAPOL traffic on the target BSS's channel. Never transmits — the battery-friendly default (passive-first preset, PROJECT_PLAN §8.2).",
+      "params": [
+        {
+          "name": "bssid",
+          "type": "string",
+          "required": true,
+          "min": null,
+          "max": null,
+          "enum_values": [],
+          "description": "Target AP BSS whose channel is dwelled on"
+        },
+        {
+          "name": "channel",
+          "type": "int",
+          "required": true,
+          "min": 1,
+          "max": 196,
+          "enum_values": [],
+          "description": "AP channel"
+        },
+        {
+          "name": "dwell_ms",
+          "type": "int",
+          "required": false,
+          "min": 50,
+          "max": 5000,
+          "enum_values": [],
+          "description": "Dwell time per channel hop"
+        }
+      ],
+      "returns": [
+        "pcap_path"
+      ],
+      "risk_tier": "low",
+      "arm_required": null,
+      "scope_class": "rf",
+      "parent": null,
+      "parents": [],
+      "ports": [],
+      "timeout_s": 15
+    },
+    {
       "id": "capture.pmkid_quiet_assoc",
       "version": "0.1.0",
       "description": "Quiet association probe: hand-built minimal RSN IE (AKM PSK/SAE) association/reassociation to elicit PMKID without deauth (ProbeNpwn pattern; battery-friendly first pass).",
@@ -490,6 +534,77 @@
       "parents": [],
       "ports": [],
       "timeout_s": 45
+    },
+    {
+      "id": "capture.pmkid_solicit",
+      "version": "0.1.0",
+      "description": "PMKID solicitation: send a minimal association request and collect the AP's PMKID from the RSN IE of the association response (ProbeNpwn pattern). No deauth; works client-free.",
+      "params": [
+        {
+          "name": "bssid",
+          "type": "string",
+          "required": true,
+          "min": null,
+          "max": null,
+          "enum_values": [],
+          "description": "Target AP BSSID"
+        },
+        {
+          "name": "channel",
+          "type": "int",
+          "required": true,
+          "min": 1,
+          "max": 196,
+          "enum_values": [],
+          "description": "AP channel"
+        }
+      ],
+      "returns": [
+        "pcap_path",
+        "pmkid_count"
+      ],
+      "risk_tier": "medium",
+      "arm_required": "pmkid_solicit",
+      "scope_class": "rf",
+      "parent": null,
+      "parents": [],
+      "ports": [],
+      "timeout_s": 20
+    },
+    {
+      "id": "capture.qos_null",
+      "version": "0.1.0",
+      "description": "QoS-Null stimulation: transmit Null-function frames with the QoS bit set so associated clients perceive a busy BSS and reassociate, eliciting a fresh handshake — without deauth (PMF-safe).",
+      "params": [
+        {
+          "name": "bssid",
+          "type": "string",
+          "required": true,
+          "min": null,
+          "max": null,
+          "enum_values": [],
+          "description": "Target AP BSSID"
+        },
+        {
+          "name": "channel",
+          "type": "int",
+          "required": true,
+          "min": 1,
+          "max": 196,
+          "enum_values": [],
+          "description": "AP channel"
+        }
+      ],
+      "returns": [
+        "pcap_path"
+      ],
+      "risk_tier": "medium",
+      "arm_required": "assoc",
+      "scope_class": "rf",
+      "parent": null,
+      "parents": [],
+      "ports": [],
+      "timeout_s": 30
     },
     {
       "id": "network.discover_hosts",

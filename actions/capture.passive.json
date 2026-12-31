@@ -1,0 +1,15 @@
+{
+  "id": "capture.passive",
+  "version": "0.1.0",
+  "description": "Passive channel dwell: receive-only listen for beacons, probe responses, and overheard EAPOL traffic on the target BSS's channel. Never transmits — the battery-friendly default (passive-first preset, PROJECT_PLAN §8.2).",
+  "params": [
+    { "name": "bssid", "type": "string", "required": true, "description": "Target AP BSS whose channel is dwelled on" },
+    { "name": "channel", "type": "int", "required": true, "min": 1, "max": 196, "description": "AP channel" },
+    { "name": "dwell_ms", "type": "int", "required": false, "min": 50, "max": 5000, "description": "Dwell time per channel hop" }
+  ],
+  "returns": ["pcap_path"],
+  "risk_tier": "low",
+  "arm_required": null,
+  "scope_class": "rf",
+  "timeout_s": 15
+}

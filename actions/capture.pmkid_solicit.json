@@ -1,0 +1,14 @@
+{
+  "id": "capture.pmkid_solicit",
+  "version": "0.1.0",
+  "description": "PMKID solicitation: send a minimal association request and collect the AP's PMKID from the RSN IE of the association response (ProbeNpwn pattern). No deauth; works client-free.",
+  "params": [
+    { "name": "bssid", "type": "string", "required": true, "description": "Target AP BSSID" },
+    { "name": "channel", "type": "int", "required": true, "min": 1, "max": 196, "description": "AP channel" }
+  ],
+  "returns": ["pcap_path", "pmkid_count"],
+  "risk_tier": "medium",
+  "arm_required": "pmkid_solicit",
+  "scope_class": "rf",
+  "timeout_s": 20
+}

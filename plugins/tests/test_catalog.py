@@ -38,6 +38,36 @@ def test_generated_catalog_loads() -> None:
     assert parity <= set(catalog)
 
 
+def test_capture_lever_set_exposed() -> None:
+    """M1 contract (PROJECT_PLAN §8.2 / ADR-0006): the full capture-lever
+    set flows codegen → generated catalog → SDK, with the safety metadata
+    the Rust dispatch gate enforces (arms default-off, passive ungated)."""
+    catalog = load_catalog()
+    levers = {
+        "capture.passive",
+        "capture.deauth_csa",
+        "capture.qos_null",
+        "capture.pmkid_solicit",
+        "capture.pmkid_quiet_assoc",
+    }
+    assert levers <= set(catalog), "lever set incomplete in generated catalog"
+    # Passive is receive-only: no arm, low risk (passive-first default).
+    passive = get_action_spec("capture.passive")
+    assert passive.arm_required is None
+    assert passive.risk_tier == "low"
+    # Transmit levers are default-off armed, medium risk at minimum.
+    for action_id, arm in [
+        ("capture.deauth_csa", "deauth"),
+        ("capture.qos_null", "assoc"),
+        ("capture.pmkid_solicit", "pmkid_solicit"),
+        ("capture.pmkid_quiet_assoc", "assoc"),
+    ]:
+        spec = get_action_spec(action_id)
+        assert spec.arm_required == arm, f"{action_id} arm mismatch"
+        assert spec.risk_tier in ("medium", "high"), f"{action_id} risk too low"
+        assert spec.scope_class == "rf"
+
+
 def test_port_conditions_exposed() -> None:
     """Port-condition gating flows through the generated catalog (ADR-0007)."""
     expected_ports = {

@@ -1,0 +1,14 @@
+{
+  "id": "capture.qos_null",
+  "version": "0.1.0",
+  "description": "QoS-Null stimulation: transmit Null-function frames with the QoS bit set so associated clients perceive a busy BSS and reassociate, eliciting a fresh handshake — without deauth (PMF-safe).",
+  "params": [
+    { "name": "bssid", "type": "string", "required": true, "description": "Target AP BSSID" },
+    { "name": "channel", "type": "int", "required": true, "min": 1, "max": 196, "description": "AP channel" }
+  ],
+  "returns": ["pcap_path"],
+  "risk_tier": "medium",
+  "arm_required": "assoc",
+  "scope_class": "rf",
+  "timeout_s": 30
+}
