@@ -278,12 +278,20 @@ impl LootStore {
         self.root.join("loot")
     }
 
-    /// The §8.8 taxonomy directories (created on demand).
+    /// The §8.8 taxonomy directories (created on demand). The potfile
+    /// directory is owner-only from creation (§8.6/§8.8 hygiene: the
+    /// cracked pool is sensitive — m5 secrets audit).
     fn ensure_dirs(&self) -> Result<(), LootError> {
         std::fs::create_dir_all(self.loot_dir().join("data_stolen"))?;
         std::fs::create_dir_all(self.loot_dir().join("findings"))?;
         std::fs::create_dir_all(self.loot_dir().join("reports"))?;
-        std::fs::create_dir_all(self.root.join("potfile"))?;
+        let potfile = self.root.join("potfile");
+        std::fs::create_dir_all(&potfile)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&potfile, std::fs::Permissions::from_mode(0o700))?;
+        }
         Ok(())
     }
 
@@ -364,10 +372,14 @@ impl LootStore {
 
     /// Record one cracked credential into the potfile (§8.8: sensitive —
     /// the local cracked pool; never rides bus events). Appends: every
-    /// crack of the run lands in the pool exactly once.
+    /// crack of the run lands in the pool exactly once. Owner-only on
+    /// disk (§8.6 hygiene, m5 secrets audit): file 0600.
     pub fn record_cracked(&self, rec: &CrackedRecord) -> Result<(), LootError> {
         self.ensure_dirs()?;
-        Self::append_jsonl(&self.root.join("potfile").join("crackedpwd.jsonl"), rec)
+        let path = self.root.join("potfile").join("crackedpwd.jsonl");
+        Self::append_jsonl(&path, rec)?;
+        crate::state_store::make_private(&path).map_err(|e| LootError::Io(e.to_string()))?;
+        Ok(())
     }
 
     /// Write one report: `reports/report-<epoch>.json` + `latest.json`
@@ -584,5 +596,36 @@ mod tests {
         assert!(eff.failed_cooldown_s > base.failed_cooldown_s * 1000);
         let zero = PowerState::Battery { pct: 0 };
         assert!(!policy.attacks_allowed(&zero));
+    }
+
+    /// §8.6/§8.8 secrets hygiene (m5 secrets audit): the cracked pool is
+    /// the sensitive book — owner-only on disk (file 0600, dir 0700,
+    /// from creation) with the credentials intact. On a networked
+    /// buttonless device, plaintext credentials never sit world-readable.
+    #[test]
+    #[cfg(unix)]
+    fn potfile_is_owner_only() {
+        use std::os::unix::fs::MetadataExt;
+        let root = temp_root("private-potfile");
+        let store = LootStore::new(&root);
+        store
+            .record_cracked(&CrackedRecord {
+                host: "10.0.0.5".into(),
+                service: "ssh".into(),
+                user: "admin".into(),
+                password: "s3cret".into(),
+            })
+            .expect("record");
+        let path = root.join("potfile").join("crackedpwd.jsonl");
+        let file_mode = std::fs::metadata(&path).expect("meta").mode() & 0o777;
+        let dir_mode = std::fs::metadata(root.join("potfile"))
+            .expect("meta")
+            .mode()
+            & 0o777;
+        assert_eq!(file_mode, 0o600, "potfile must be owner-only");
+        assert_eq!(dir_mode, 0o700, "potfile dir must be owner-only");
+        let raw = std::fs::read_to_string(&path).expect("read");
+        assert!(raw.contains("s3cret"), "contents intact: {raw}");
+        std::fs::remove_dir_all(&root).ok();
     }
 }

@@ -319,12 +319,17 @@ impl ManifestStore {
     }
 
     /// Durable persistence (§8.8 `manifests/`): write the whole store as
-    /// per-target JSONL. Parent directories are created.
+    /// per-target JSONL. Parent directories are created. Owner-only on
+    /// disk (§8.6 hygiene, m5 secrets audit): a confirmed crack stores its
+    /// PSK on the row (rotation-detection baseline), so the manifest can
+    /// carry a secret — file 0600, directory 0700.
     pub fn save_to_path(&self, path: &Path) -> Result<(), String> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| format!("manifests dir: {e}"))?;
         }
-        std::fs::write(path, self.to_jsonl()).map_err(|e| format!("manifest write: {e}"))
+        std::fs::write(path, self.to_jsonl()).map_err(|e| format!("manifest write: {e}"))?;
+        crate::state_store::make_private(path).map_err(|e| format!("manifest permissions: {e}"))?;
+        Ok(())
     }
 
     /// Load a durable manifest. `Ok(None)` = first boot (no file);
@@ -582,6 +587,49 @@ mod tests {
         // Corrupt record → fail closed (crack-sync replays, never trusts).
         std::fs::write(&path, "{corrupt\n").expect("corrupt");
         assert!(ManifestStore::load_from_path(&path).is_err());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// §8.6/§8.8 secrets hygiene (m5 secrets audit): the manifest can
+    /// carry a confirmed PSK (the rotation-detection baseline), so it is
+    /// owner-only on disk — file 0600, directory 0700 — and the PSK
+    /// survives the round-trip. Plaintext secrets never sit
+    /// world-readable on a networked buttonless device.
+    #[test]
+    #[cfg(unix)]
+    fn manifest_with_psk_is_owner_only() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = std::env::temp_dir().join(format!(
+            "wifikitty-manifest-test-private-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("manifests").join("manifests.jsonl");
+        let mut s = ManifestStore::new();
+        s.record_capture(B1, "home", 6, false, CaptureQuality::Eapol, 100);
+        s.mark_submitted(B1, 200).expect("submit");
+        s.mark_cracked(B1, 300).expect("crack");
+        s.set_psk(B1, "s3cret-psk").expect("psk");
+        s.save_to_path(&path).expect("save");
+        let file_mode = std::fs::metadata(&path).expect("meta").mode() & 0o777;
+        let dir_mode = std::fs::metadata(dir.join("manifests"))
+            .expect("meta")
+            .mode()
+            & 0o777;
+        assert_eq!(file_mode, 0o600, "manifest must be owner-only");
+        assert_eq!(dir_mode, 0o700, "manifests dir must be owner-only");
+        let loaded = ManifestStore::load_from_path(&path)
+            .expect("load")
+            .expect("exists");
+        assert_eq!(
+            loaded.get(B1).unwrap().psk.as_deref(),
+            Some("s3cret-psk"),
+            "the PSK round-trips"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 }

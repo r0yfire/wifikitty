@@ -91,6 +91,28 @@ pub fn redact(value: &serde_json::Value) -> serde_json::Value {
     }
 }
 
+/// §8.8 secrets hygiene (m5 secrets audit): tighten a sensitive book to
+/// owner-only — file 0600, parent directory 0700 — so plaintext
+/// credentials (the potfile) and stored PSKs (manifests) never sit
+/// world-readable on a networked buttonless device. Applied at every
+/// sensitive write site; a no-op on non-unix platforms (the device
+/// target is always unix).
+pub fn make_private(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        if let Some(dir) = path.parent() {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
 /// The §8.8 `state/` + `logs/` store rooted at a data directory
 /// (`/var/lib/wifikitty` on device, any temp dir in tests).
 #[derive(Debug, Clone)]
@@ -127,12 +149,6 @@ impl StateStore {
     /// crack-sync backends and reward loop consume.
     pub fn manifests_path(&self) -> PathBuf {
         self.root.join("manifests").join("manifests.jsonl")
-    }
-
-    /// §8.8 `potfile/`: the local cracked pool (sensitive — the secrets
-    /// hygiene rules apply; the audit path redacts PSK-like fields).
-    pub fn potfile_path(&self) -> PathBuf {
-        self.root.join("potfile").join("potfile.txt")
     }
 
     /// Persist the manifest store under the §8.8 root.
