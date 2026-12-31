@@ -67,12 +67,25 @@ either mode automatically, `WFK_PI_HOST` forces an address):
 - **direct** (default): Pi static `10.0.0.2/24`, host `10.0.0.1/24`
   (`set_host_ip.sh`). Deterministic; no internet on the Pi.
 - **sharing**: macOS *Internet Sharing* — System Settings → General →
-  Sharing → Internet Sharing: share **WiFi** to the **Raspberry Pi USB
-  Gadget** interface, then `zsh tools/pi/set_link_mode.sh sharing`
+  Sharing → Internet Sharing: share your uplink (**WiFi or Ethernet**;
+  the acceptance rig shares Ethernet `en0`) to the **gadget** interface
+  (macOS lists it under its current USB-descriptor name — see the
+  caveat below), then `zsh tools/pi/set_link_mode.sh sharing`
   switches the Pi profile to DHCP (the Pi then gets address + NAT + DNS
   from the Mac — `apt` works). `set_link_mode.sh direct` switches back.
   Enable sharing in the GUI **before** running the switch (DHCP needs a
   server).
+
+Naming caveat (observed 2026-12-31): the gadget's USB descriptors can
+change across power cycles — the same device enumerated as
+"Raspberry Pi USB Gadget" (VID 0x2e8a) after a flash and as
+"RNDIS/Ethernet Gadget" (VID 0x0525) after a cold boot, same en8 and
+same MACs. All tools resolve the link by its **pinned MACs** (host
+side `02:00:00:00:00:01`, device side `02:00:00:00:00:02`), never by
+port name. Also: do NOT toggle the network service (disable/enable) to
+"refresh" the interface — the cycle took the live RNDIS interface down
+(no carrier until the device was power-cycled); `set_host_ip.sh`'s
+ifconfig force-apply is the supported refresh.
 
 ## Status (2026-12-31)
 
