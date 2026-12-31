@@ -25,16 +25,18 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::bandit::BanditState;
 use crate::catalog::Catalog;
 use crate::crack_sync::{CrackBackend, CrackOutcome};
 use crate::dispatch::{
     self, Arms, Decision, DispatchRequest, DispatchState, RetryPolicy, ScopePolicy,
 };
 use crate::event_bus::{EngineEvent, EventBus};
+use crate::genes::{Gene, GeneStore};
 use crate::manifest::{CaptureQuality, ManifestEntry, ManifestState, ManifestStore};
 use crate::prescan::{hop_schedule, prescan_gate, Blacklist, ChannelPolicy, GateDecision};
 use crate::radio::{accept_capture, RadioDriver};
-use crate::rewards::XP_PER_CRACK;
+use crate::rewards::{RewardWeights, XP_PER_CRACK};
 use crate::state_store::{store_at, EngineState, ENGINE_STATE_VERSION};
 use crate::targeting::{BackoffPolicy, ReverifyPolicy};
 
@@ -102,6 +104,17 @@ pub struct CaptureEngine {
     pub backoff: BackoffPolicy,
     /// Rotated-PSK reverify policy (§8.5, wifi-sapper ADR-0070/0072).
     pub reverify: ReverifyPolicy,
+    /// L1 bandit state (§8.1 policy/decider fast lane, ADR-0004): per-target
+    /// capture statistics + per-strategy UCB + crack corrections. Durable
+    /// across restarts (§8.8 `bandit/`).
+    pub bandit: BanditState,
+    /// L2 gene store (§8.5 slow lane, ADR-0004): crack-validated strategy
+    /// genes. Durable across restarts (§8.8 `genes/`).
+    pub genes: GeneStore,
+    /// Composite-reward weights (ADR-0004). Deployment configuration —
+    /// provisioning wires user overrides (M5); the default is the shipped
+    /// constant set and is contract-tested against the example config.
+    pub weights: RewardWeights,
     /// Dispatch bookkeeping (rate/cooldown) — per-run by design: cooldowns
     /// are tactical and short-lived, unlike manifest/blacklist records.
     dispatch_state: DispatchState,
@@ -128,6 +141,8 @@ impl CaptureEngine {
         let manifest = store.load_manifests()?.unwrap_or_default();
         let blacklist = store.load_blacklist()?.unwrap_or_default();
         let backoff = store.load_backoff()?.unwrap_or_default();
+        let bandit = store.load_bandit()?.unwrap_or_default();
+        let genes = store.load_genes()?.unwrap_or_default();
         let (xp, cracked_count) = match store.load_state()? {
             Some(s) => (s.xp, s.cracked_count),
             None => (0, 0),
@@ -136,6 +151,8 @@ impl CaptureEngine {
             manifest,
             blacklist,
             backoff,
+            bandit,
+            genes,
             xp,
             cracked_count,
             ..Self::default()
@@ -274,6 +291,11 @@ impl CaptureEngine {
                             None => {
                                 report.rejected += 1;
                                 self.blacklist.note_failure(&bss.bssid, now);
+                                // L1 telemetry (ADR-0004): the rejection
+                                // informs the bandit (banks nothing) —
+                                // attempts grow, successes do not.
+                                self.bandit
+                                    .note_attempt(&bss.bssid, lever.name(), false, 0.0, now);
                                 // §8.5 targeting feedback: never-captured
                                 // BSSes grow their backoff window; a
                                 // failed reverify restores the crack with
@@ -294,6 +316,17 @@ impl CaptureEngine {
                                 report.verified += 1;
                                 self.blacklist.note_success(&bss.bssid);
                                 self.backoff.note_success(&bss.bssid);
+                                // L1 telemetry (ADR-0004): the verified
+                                // attempt banks the composite telemetry
+                                // term on the target and the strategy
+                                // that pulled it.
+                                self.bandit.note_attempt(
+                                    &bss.bssid,
+                                    lever.name(),
+                                    true,
+                                    self.weights.xp_per_capture as f64,
+                                    now,
+                                );
                                 bus.publish(EngineEvent::CaptureVerified {
                                     bssid: bss.bssid.clone(),
                                     quality: quality_name(quality),
@@ -383,6 +416,33 @@ impl CaptureEngine {
                     });
                 }
             }
+            // ADR-0004 learning corrections (crack-validated signal):
+            // a confirmed crack retroactively boosts the target, banks
+            // the crack-validated composite on the strategy that
+            // produced the material, and crystallizes its gene (L1
+            // fast lane + L2 slow lane consume the same evidence). A
+            // conclusive negative decays the success estimate —
+            // bounded, fail-closed learning.
+            if cracked {
+                let crack_reward = self.weights.xp_per_crack as f64;
+                self.bandit.note_crack(&entry.bssid, crack_reward, now);
+                if let Some(producer) = self.bandit.producer(&entry.bssid).map(str::to_string) {
+                    self.bandit.credit_strategy(&producer, crack_reward);
+                    self.genes.crystallize(&Gene {
+                        id: producer,
+                        params: serde_json::json!({}),
+                        confidence: 0.0,
+                        context: format!(
+                            "quality={},pmf={}",
+                            quality_name(entry.quality),
+                            entry.pmf
+                        ),
+                        updated_epoch_s: now,
+                    });
+                }
+            } else if matches!(outcome, CrackOutcome::Negative { .. }) {
+                self.bandit.note_negative(&entry.bssid, now);
+            }
         }
 
         // 4. Durability at epoch end (§8.8).
@@ -451,6 +511,8 @@ impl CaptureEngine {
         store.save_manifests(&self.manifest)?;
         store.save_blacklist(&self.blacklist)?;
         store.save_backoff(&self.backoff)?;
+        store.save_bandit(&self.bandit)?;
+        store.save_genes(&self.genes)?;
         let mut arm_names: Vec<String> = arms.armed.iter().cloned().collect();
         arm_names.sort();
         let state = EngineState {
@@ -1089,5 +1151,194 @@ mod tests {
             engine.manifest.get(mesh).expect("mesh").state,
             ManifestState::Cracked
         );
+    }
+
+    /// ADR-0004 learning seam contract (verification policy §7): crack
+    /// outcomes correct the L1 bandit and crystallize L2 genes — the
+    /// crack-validated signal is the *only* thing that crystallizes,
+    /// conclusive negatives decay success estimates (bounded), and the
+    /// credits land on the producing strategy with the configured
+    /// weights. Reverify re-cracks re-validate the gene (confidence
+    /// rises, no rotation event for the same PSK).
+    #[test]
+    fn crack_outcomes_correct_bandit_and_crystallize_genes() {
+        use crate::genes::{CRYSTALLIZE_STEP, GENE_BIRTH_CONFIDENCE};
+
+        let catalog = Catalog::load_generated().expect("generated catalog");
+        let aps = demo_aps();
+        let mesh = "02:aa:bb:00:00:01";
+        let cfg = CaptureConfig::default();
+        let mut engine = CaptureEngine::new();
+        // Weights are real configuration flowing into the corrections,
+        // not decoration (the example-config contract pins the defaults).
+        engine.weights.xp_per_crack = 500;
+        let mut bus = EventBus::new();
+        let interval = crate::targeting::DEFAULT_REVERIFY_INTERVAL_S;
+
+        // ManualBackend knows only mesh: its crack, cafe/lab conclusive
+        // negatives (unknown BSSID → Negative, fail closed).
+        let pipeline = |psk: &str| {
+            CrackSyncPipeline::new(vec![Box::new(
+                ManualBackend::from_text(&format!(r#"{{"bssid":"{mesh}","psk":"{psk}"}}"#))
+                    .expect("manual import"),
+            )])
+        };
+        let epoch = |engine: &mut CaptureEngine,
+                     driver: &mut FakeRadioDriver,
+                     oracle: &mut CrackSyncPipeline,
+                     bus: &mut EventBus,
+                     now: u64| {
+            engine
+                .epoch(
+                    &catalog,
+                    &demo_arms(),
+                    &ScopePolicy::default(),
+                    &RetryPolicy::default(),
+                    &cfg,
+                    now,
+                    driver,
+                    oracle,
+                    bus,
+                )
+                .expect("epoch ok")
+        };
+
+        // Epoch 1: all three demo APs capture; mesh cracks, cafe/lab go
+        // negative. Telemetry banks on target+strategy; the crack banks
+        // 500 on both and crystallizes the producing strategy's gene.
+        let mut driver = FakeRadioDriver::new(aps.clone());
+        let mut p1 = pipeline("pw-mesh");
+        let r1 = epoch(&mut engine, &mut driver, &mut p1, &mut bus, T0);
+        assert_eq!(r1.verified, 3);
+        assert_eq!(r1.cracked, 1);
+        assert_eq!(engine.xp, XP_PER_CRACK, "XP stream untouched by weights");
+
+        // L1: the crack retroactively boosts mesh; the never-cracked
+        // cafe material decays (bounded: one success step per negative).
+        let m = engine.bandit.target(mesh).expect("mesh row");
+        assert_eq!((m.attempts, m.successes, m.cracks), (1, 1, 1));
+        assert!(
+            (m.reward_sum - 510.0).abs() < 1e-9,
+            "telemetry 10 + crack 500 banked: {}",
+            m.reward_sum
+        );
+        let cafe = "02:aa:bb:00:00:02";
+        let c = engine.bandit.target(cafe).expect("cafe row");
+        assert_eq!(c.successes, 0, "never-cracked success decayed");
+        assert_eq!(c.negatives, 1);
+        assert!(m.score() > c.score(), "crack boosts the ranking");
+
+        // Provenance: the producing strategy banked the same credits,
+        // and its gene crystallized in the mesh's context.
+        let producer = engine.bandit.producer(mesh).expect("producer").to_string();
+        let ps = engine.bandit.strategy(&producer).expect("strategy row");
+        assert!(
+            (ps.reward_sum - 510.0).abs() < 1e-9,
+            "strategy credit follows the weights: {}",
+            ps.reward_sum
+        );
+        assert_eq!(
+            engine.genes.len(),
+            1,
+            "only the cracked material crystallizes"
+        );
+        let gene = engine.genes.get(&producer).expect("gene");
+        assert_eq!(gene.confidence, GENE_BIRTH_CONFIDENCE);
+        assert_eq!(gene.context, "quality=eapol,pmf=false");
+
+        // Epoch 2 (reverify due, same PSK): the re-crack re-validates —
+        // gene confidence rises, no rotation, cafe/lab stay skipped
+        // (negative left them Submitted: replay, not loss).
+        let mut p2 = pipeline("pw-mesh");
+        let r2 = epoch(&mut engine, &mut driver, &mut p2, &mut bus, T0 + interval);
+        assert_eq!(r2.reverify_started, 1);
+        assert_eq!(r2.cracked, 1);
+        assert_eq!(r2.skipped_captured, 2);
+        let m2 = engine.bandit.target(mesh).expect("mesh row");
+        assert_eq!(m2.cracks, 2);
+        assert!(
+            (m2.reward_sum - 1_020.0).abs() < 1e-9,
+            "second crack re-banks: {}",
+            m2.reward_sum
+        );
+        let gene2 = engine.genes.get(&producer).expect("gene");
+        assert!(
+            (gene2.confidence - (GENE_BIRTH_CONFIDENCE + CRYSTALLIZE_STEP)).abs() < 1e-9,
+            "crack-validated re-validation raises confidence: {}",
+            gene2.confidence
+        );
+        assert!(
+            !bus.events()
+                .iter()
+                .any(|e| matches!(e, EngineEvent::PskRotated { .. })),
+            "same PSK is not a rotation"
+        );
+    }
+
+    /// §8.8 durability seam contract: L1/L2 learning state survives a
+    /// restart (no amnesia — learning is as durable as the manifest),
+    /// and a corrupt learning record fails closed like every other one.
+    #[test]
+    fn learning_state_survives_restart_fail_closed() {
+        let catalog = Catalog::load_generated().expect("generated catalog");
+        let aps = demo_aps();
+        let mesh = "02:aa:bb:00:00:01";
+        let cafe = "02:aa:bb:00:00:02";
+        let root = temp_root("bandit-genes");
+        let cfg = CaptureConfig {
+            state_dir: Some(root.clone()),
+            ..Default::default()
+        };
+
+        // Epoch 1: mesh cracks, cafe goes negative — corrections land.
+        let mut engine = CaptureEngine::new();
+        let mut driver = FakeRadioDriver::new(aps.clone());
+        let mut bus = EventBus::new();
+        let mut p1 = CrackSyncPipeline::new(vec![Box::new(
+            ManualBackend::from_text(&format!(r#"{{"bssid":"{mesh}","psk":"pw-mesh"}}"#))
+                .expect("manual import"),
+        )]);
+        engine
+            .epoch(
+                &catalog,
+                &demo_arms(),
+                &ScopePolicy::default(),
+                &RetryPolicy::default(),
+                &cfg,
+                T0,
+                &mut driver,
+                &mut p1,
+                &mut bus,
+            )
+            .expect("epoch 1");
+        let producer = engine.bandit.producer(mesh).expect("producer").to_string();
+        drop(engine);
+
+        // Boot 2: learning reloads — boosts, decays, provenance, genes.
+        let reloaded = CaptureEngine::load(&root).expect("resume");
+        let m = reloaded.bandit.target(mesh).expect("mesh row");
+        assert_eq!(m.cracks, 1, "crack corrections persist");
+        assert_eq!(reloaded.bandit.producer(mesh), Some(producer.as_str()));
+        assert_eq!(
+            reloaded.bandit.target(cafe).expect("cafe row").successes,
+            0,
+            "bounded decay persists"
+        );
+        let gene = reloaded.genes.get(&producer).expect("gene");
+        assert_eq!(gene.context, "quality=eapol,pmf=false");
+        assert_eq!(reloaded.xp, XP_PER_CRACK);
+
+        // Fail closed: a corrupt learning record is an error, never a
+        // silent reset to zero learning.
+        std::fs::write(reloaded_bandit_path(&root), "{broken\n").expect("corrupt");
+        assert!(
+            CaptureEngine::load(&root).is_err(),
+            "corrupt bandit fails closed"
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    fn reloaded_bandit_path(root: &std::path::Path) -> std::path::PathBuf {
+        crate::state_store::StateStore::new(root).bandit_path()
     }
 }

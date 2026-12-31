@@ -205,6 +205,63 @@ impl StateStore {
             .map(Some)
     }
 
+    /// §8.8 `bandit/`: L1 learning state (per-target Thompson proxy +
+    /// per-strategy UCB + producing-strategy provenance).
+    pub fn bandit_path(&self) -> PathBuf {
+        self.root.join("bandit").join("bandit.json")
+    }
+
+    /// Persist the L1 bandit state under the §8.8 root.
+    pub fn save_bandit(&self, bandit: &crate::bandit::BanditState) -> Result<(), String> {
+        let path = self.bandit_path();
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("bandit dir: {e}"))?;
+        }
+        let json =
+            serde_json::to_string_pretty(bandit).map_err(|e| format!("bandit serialize: {e}"))?;
+        std::fs::write(&path, json + "\n").map_err(|e| format!("bandit write: {e}"))
+    }
+
+    /// Load the L1 bandit state. `Ok(None)` = first boot; `Err` = corrupt
+    /// JSON — fail closed rather than run with guessed learning history.
+    pub fn load_bandit(&self) -> Result<Option<crate::bandit::BanditState>, String> {
+        let path = self.bandit_path();
+        if !path.exists() {
+            return Ok(None);
+        }
+        let raw = std::fs::read_to_string(&path).map_err(|e| format!("bandit read: {e}"))?;
+        serde_json::from_str(&raw)
+            .map_err(|e| format!("bandit parse: {e}"))
+            .map(Some)
+    }
+
+    /// §8.8 `genes/`: L2 gene store (JSONL — one gene per line).
+    pub fn genes_path(&self) -> PathBuf {
+        self.root.join("genes").join("genes.jsonl")
+    }
+
+    /// Persist the L2 gene store under the §8.8 root.
+    pub fn save_genes(&self, genes: &crate::genes::GeneStore) -> Result<(), String> {
+        let path = self.genes_path();
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("genes dir: {e}"))?;
+        }
+        std::fs::write(&path, genes.to_jsonl()).map_err(|e| format!("genes write: {e}"))
+    }
+
+    /// Load the L2 gene store. `Ok(None)` = first boot; `Err` = a
+    /// malformed line — fail closed (same contract as manifests).
+    pub fn load_genes(&self) -> Result<Option<crate::genes::GeneStore>, String> {
+        let path = self.genes_path();
+        if !path.exists() {
+            return Ok(None);
+        }
+        let raw = std::fs::read_to_string(&path).map_err(|e| format!("genes read: {e}"))?;
+        crate::genes::GeneStore::from_jsonl(&raw)
+            .map_err(|e| format!("genes parse: {e}"))
+            .map(Some)
+    }
+
     /// Persist the versioned engine state (§8.8 `state/`).
     pub fn save_state(&self, state: &EngineState) -> Result<(), String> {
         let path = self.state_path();

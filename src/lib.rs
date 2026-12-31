@@ -10,12 +10,14 @@
 //! (PROJECT_PLAN.md §7). No hardware I/O, no display, no network:
 //! everything here runs under `cargo test` on a laptop.
 
+pub mod bandit;
 pub mod capture_engine;
 pub mod catalog;
 pub mod crack_sync;
 pub mod dispatch;
 pub mod engine;
 pub mod event_bus;
+pub mod genes;
 pub mod manifest;
 pub mod prescan;
 pub mod radio;
