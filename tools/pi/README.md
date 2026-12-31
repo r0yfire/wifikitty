@@ -149,6 +149,19 @@ appends them idempotently (section 2d); re-run → `BOOTFS-OK` → ejected.
 (Side evidence: `dtoverlay=nospi10` appears on the fresh flash too — it
 ships with the image and was never a local edit.)
 
+**Black box (added the same day):** every boot, `wifikitty-gadget-up.sh`
+also dumps USB-gadget state — UDC binding (`/sys/class/udc`), netdevs,
+NM state, kernel usb lines — to `WIKIFITY-DIAG.txt` on the FAT boot
+partition. The card carries its own evidence: after any boot, seat it in
+the reader and the device-side truth (did dwc2 bind? is usb0 up?) is
+readable from macOS without a network. Corollary rule: **a first boot
+gets 10 undisturbed minutes** — fsck + rootfs resize + cloud-init are
+slow on a Zero W, and a single `[FAILED]` line (e.g. the cosmetic
+NetworkManager-dispatcher hook runner, which blocks neither boot nor
+networking) is not a reason to pull power. An interrupted first boot
+leaves no provision stamp and no diag — i.e. no evidence, which is the
+one state we now refuse to boot into.
+
 ## Status (2026-12-31)
 
 The acceptance SD was provisioned (trixie armhf, cloud-init user `pi`).

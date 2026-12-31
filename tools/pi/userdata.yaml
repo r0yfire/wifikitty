@@ -34,6 +34,17 @@ write_files:
       #!/bin/sh
       nmcli device set usb0 managed yes 2>/dev/null || true
       nmcli connection up gadget ifname usb0 2>/dev/null || true
+      # black box: dump USB-gadget state to the FAT boot partition, which
+      # macOS can read WITHOUT any network — device-side evidence that
+      # survives even when the gadget never enumerates (added 2026-12-31).
+      D=/boot/firmware/WIKIFITY-DIAG.txt
+      {
+        echo "== wifikitty diag $(date)"
+        echo "-- udc (dwc2 peripheral binding):"; ls /sys/class/udc/ 2>&1
+        echo "-- netdevs:"; ip -br link 2>&1
+        echo "-- nmcli:"; nmcli -t -f DEVICE,STATE,CONNECTION device 2>&1
+        echo "-- kernel usb lines:"; dmesg 2>/dev/null | grep -iE "dwc2|g_ether|udc|usb" | tail -40
+      } > "$D" 2>&1 || true
       EOS
       chmod 0755 /usr/local/sbin/wifikitty-gadget-up.sh
 
@@ -80,6 +91,8 @@ write_files:
         ip -br addr show usb0 2>&1
         nmcli -t -f DEVICE,STATE,CONNECTION device 2>&1
       } > /boot/firmware/WIKIFITY-PROVISIONED 2>&1 || true
+      # refresh the FAT black-box diagnostic with post-provisioning state
+      /usr/local/sbin/wifikitty-gadget-up.sh >/dev/null 2>&1 || true
       echo PROVISION-DONE
   # Stable gadget MACs, pinned kernel-side by fix_bootfs.sh (cmdline params)
   # and mirrored here for userspace module reloads. Without fixed MACs
