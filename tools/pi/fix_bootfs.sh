@@ -60,5 +60,13 @@ echo "== after: dwc2 lines"; grep -n "dwc2" "$B/config.txt"
 echo "== after: cmdline"; cat "$B/cmdline.txt"
 echo "== after: user-data head"; head -4 "$B/user-data"
 ls -la "$B/ssh" "$B/user-data" "$B/meta-data" 2>&1
+# 4) hard gate: byte-level verification (verify_bootfs.sh) must pass before
+#    the card is declared done — added 2026-12-31 after repeated
+# "config looks right but gadget never enumerates" incidents. No eject, no
+# FIXED-AND-EJECTED, on failure.
+if ! zsh "$SCRIPT_DIR/verify_bootfs.sh" "$B"; then
+  echo "ERROR: bootfs gate FAILED — card left mounted, NOT ejected"
+  exit 1
+fi
 sync
 diskutil eject "$DISK" && echo FIXED-AND-EJECTED

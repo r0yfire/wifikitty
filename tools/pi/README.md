@@ -109,6 +109,37 @@ level, not just the network layer). Discriminators, in order:
   (`console=serial0,115200` is already in cmdline.txt) + a 3.3 V USB-TTL
   adapter shows boot/panic/gadget-binding directly.
 
+## Card integrity: single writer + byte gate (anti-recurrence rule)
+
+Added 2026-12-31 after four gadget-enumeration incidents following
+reboots/config changes. The rule, so "the config is wrong" is never an
+unverifiable claim again:
+
+1. **Single writer**: every write to the card goes through
+   `fix_bootfs.sh` (idempotent). No ad-hoc edits to `cmdline.txt` /
+   `config.txt` / `user-data` on a mounted card.
+2. **Byte gate**: `verify_bootfs.sh` is read-only and checks
+   boot-critical state against the repo's golden sources — cmdline is a
+   single LF-terminated line with no CR and all required tokens
+   (`modules-load=dwc2,g_ether`, both pinned MAC params); exactly one
+   active `dr_mode=peripheral`, zero active `dr_mode=host`; E-ink
+   `dtparam` lines present once each; `user-data` sha256 identical to
+   `userdata.yaml`. `fix_bootfs.sh` now runs the gate itself and
+   refuses to eject on failure.
+3. **Handoff gate**: run `zsh tools/pi/verify_bootfs.sh` before any Pi
+   reboot or handoff; `BOOTFS-OK` or the card does not go in the Pi.
+4. **Host-side changes never require touching the card**: interface
+   refresh is `set_host_ip.sh`'s ifconfig force-apply only (no service
+   toggling); the Pi re-applies its own config every boot via
+   `wifikitty-gadget.service`.
+
+Audit 2026-12-31 (post-incident, card in reader): gate passed
+`BOOTFS-OK` — the card's boot-critical contents were intact through the
+incident (user-data sha256 `94a08df7…` identical to the repo source),
+so that incident's evidence points away from card contents; the re-flash
+below is for determinism, and the gate makes the next occurrence
+diagnosable in one second.
+
 ## Status (2026-12-31)
 
 The acceptance SD was provisioned (trixie armhf, cloud-init user `pi`).
