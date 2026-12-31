@@ -156,6 +156,14 @@ pub enum EngineEvent {
         path: String,
         bytes: u64,
     },
+    /// The pet's mood changed (§8.7/§9-M4): the duty loop publishes
+    /// committed transitions (hysteresis-gated, ADR-0005 — mood is
+    /// derived, never chosen) — mood is auditable, never silent.
+    MoodChanged {
+        from: crate::pet::Mood,
+        to: crate::pet::Mood,
+        reason: String,
+    },
 }
 
 impl EngineEvent {
@@ -191,6 +199,7 @@ impl EngineEvent {
             EngineEvent::VulnFindings { .. } => "vuln_findings",
             EngineEvent::ServiceCracked { .. } => "service_cracked",
             EngineEvent::LootRecorded { .. } => "loot_recorded",
+            EngineEvent::MoodChanged { .. } => "mood_changed",
         }
     }
 
@@ -443,8 +452,13 @@ mod tests {
                 path: "/p".into(),
                 bytes: 0,
             },
+            EngineEvent::MoodChanged {
+                from: crate::pet::Mood::Content,
+                to: crate::pet::Mood::Excited,
+                reason: "r".into(),
+            },
         ];
-        assert_eq!(samples.len(), 28, "every EngineEvent variant is covered");
+        assert_eq!(samples.len(), 29, "every EngineEvent variant is covered");
         for ev in &samples {
             let parsed: serde_json::Value =
                 serde_json::from_str(&ev.to_jsonl()).expect("valid JSONL");

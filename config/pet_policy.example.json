@@ -1,0 +1,7 @@
+{
+  "comment": "Example pet policy for the §8.7 mood layer (ADR-0005). Hysteresis window is the NeuroVulture 30 s; ladder thresholds and the coin-economy tier match the src/pet.rs defaults.",
+  "hysteresis_s": 30,
+  "excited_window_s": 600,
+  "bored_after_s": 3600,
+  "coins_per_xp": 10
+}

@@ -205,6 +205,45 @@ impl StateStore {
             .map(Some)
     }
 
+    /// §8.8 `state/pet_state.json`: the versioned pet state (mood +
+    /// economy + hysteresis bookkeeping) persists across restarts — a
+    /// reboot never loses the pet's mood history mid-hysteresis.
+    pub fn pet_state_path(&self) -> PathBuf {
+        self.root.join("state").join("pet_state.json")
+    }
+
+    /// Persist the pet state under the §8.8 root.
+    pub fn save_pet_state(&self, state: &crate::pet::PetState) -> Result<(), String> {
+        let path = self.pet_state_path();
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("state dir: {e}"))?;
+        }
+        let json =
+            serde_json::to_string_pretty(state).map_err(|e| format!("pet state serialize: {e}"))?;
+        std::fs::write(&path, json + "\n").map_err(|e| format!("pet state write: {e}"))
+    }
+
+    /// Load the pet state. `Ok(None)` = first boot (no file); `Err` =
+    /// corrupt JSON or unknown schema version — fail closed, never guess
+    /// (§8.8 versioned).
+    pub fn load_pet_state(&self) -> Result<Option<crate::pet::PetState>, String> {
+        let path = self.pet_state_path();
+        if !path.exists() {
+            return Ok(None);
+        }
+        let raw = std::fs::read_to_string(&path).map_err(|e| format!("pet state read: {e}"))?;
+        let state: crate::pet::PetState =
+            serde_json::from_str(&raw).map_err(|e| format!("pet state parse: {e}"))?;
+        if state.version != crate::pet::PET_STATE_VERSION {
+            return Err(format!(
+                "unsupported pet state version {} (expected {})",
+                state.version,
+                crate::pet::PET_STATE_VERSION
+            ));
+        }
+        Ok(Some(state))
+    }
+
     /// §8.8 `bandit/`: L1 learning state (per-target Thompson proxy +
     /// per-strategy UCB + producing-strategy provenance).
     pub fn bandit_path(&self) -> PathBuf {
@@ -397,6 +436,42 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
     }
 
+    /// §8.8 pet-state contract: versioned round-trip (hysteresis
+    /// bookkeeping intact), first boot `Ok(None)`, corrupt or unknown
+    /// version fails closed — a reboot never runs on guessed mood state.
+    #[test]
+    fn pet_state_roundtrip_and_fail_closed() {
+        use crate::pet::{Mood, PetState, PET_STATE_VERSION};
+        let root = temp_root("pet-state");
+        let store = StateStore::new(&root);
+        assert_eq!(
+            store.pet_state_path(),
+            root.join("state").join("pet_state.json")
+        );
+        // First boot: no state, no crash.
+        assert_eq!(store.load_pet_state().expect("first boot"), None);
+        let state = PetState {
+            mood: Mood::Excited,
+            coins: 45,
+            last_rewarding_epoch_s: Some(1_700_000_000),
+            pending_mood: Some(Mood::Sleeping),
+            pending_since_epoch_s: Some(1_700_000_030),
+            ..PetState::default()
+        };
+        store.save_pet_state(&state).expect("save");
+        assert_eq!(store.load_pet_state().expect("load").as_ref(), Some(&state));
+        // Corrupt JSON fails closed.
+        std::fs::write(store.pet_state_path(), "{not json").expect("corrupt");
+        assert!(store.load_pet_state().is_err());
+        // Unknown schema version fails closed (§8.8 "versioned").
+        let mut future = state;
+        future.version = PET_STATE_VERSION + 99;
+        store.save_pet_state(&future).expect("save");
+        let err = store.load_pet_state().expect_err("unknown version");
+        assert!(err.contains("unsupported pet state version"), "{err}");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
     /// §8.6 secrets hygiene: the logging path masks secret-like fields,
     /// recursively, and leaves everything else untouched.
     #[test]
@@ -446,8 +521,12 @@ mod tests {
             .mark_submitted("02:aa:bb:00:00:01", 1_700_000_100)
             .expect("submit");
         store.save_manifests(&manifests).expect("save");
-        // Also proves the §8.8 layout coexists: state + logs + manifests.
+        // Also proves the §8.8 layout coexists: state + logs + manifests
+        // + pet state.
         store.save_state(&sample_state()).expect("state");
+        store
+            .save_pet_state(&crate::pet::PetState::default())
+            .expect("pet state");
         store.audit(&EngineEvent::Scan { aps: 1 }).expect("audit");
         let loaded = store.load_manifests().expect("load").expect("saved");
         assert_eq!(
@@ -458,7 +537,11 @@ mod tests {
             loaded.get("02:aa:bb:00:00:01").unwrap().quality,
             CaptureQuality::Eapol
         );
-        assert!(store.state_path().exists() && store.audit_path().exists());
+        assert!(
+            store.state_path().exists()
+                && store.audit_path().exists()
+                && store.pet_state_path().exists()
+        );
         std::fs::remove_dir_all(&root).ok();
     }
 

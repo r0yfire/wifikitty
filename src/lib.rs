@@ -6,7 +6,8 @@
 //! headless capture engine with the radio-driver seam and verified
 //! capture acceptance (ADR-0003/0006, §8.3), pre-scan gating, per-target
 //! cracked-result manifests (ADR-0004), the reward/pet event consumer
-//! (ADR-0004/0005), and a hardware-free simulation harness
+//! and the §8.7 pet persona (mood ladder + coin economy, ADR-0004/0005),
+//! and a hardware-free simulation harness
 //! (PROJECT_PLAN.md §7). No hardware I/O, no display, no network:
 //! everything here runs under `cargo test` on a laptop.
 
@@ -23,6 +24,7 @@ pub mod genes;
 pub mod join;
 pub mod loot;
 pub mod manifest;
+pub mod pet;
 pub mod prescan;
 pub mod radio;
 pub mod rewards;

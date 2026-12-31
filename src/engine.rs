@@ -826,6 +826,112 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
     }
 
+    /// Engine-event → pet-consumer contract (verification policy §7,
+    /// §8.7/§9-M4): engine events flow through the bus into the pet —
+    /// its economy mirrors the engine's own XP books (crack-tier coins,
+    /// reward recency on the loop's clock), the mood ladder commits on
+    /// the injected clock, the committed transition is published as
+    /// [`EngineEvent::MoodChanged`] (auditable, never silent), and the
+    /// hysteresis bookkeeping survives the §8.8 pet-state store — a
+    /// reboot never loses mid-window mood history.
+    #[test]
+    fn engine_events_feed_pet_consumer() {
+        use crate::pet::{Mood, PetPersona};
+
+        let catalog = Catalog::load_generated().expect("generated catalog");
+        let mut orch = Orchestrator::new();
+        orch.join = JoinState::joined("mesh-home");
+        let mut bus = EventBus::new();
+        let mut pet = PetPersona::default();
+
+        let hosts = demo_hosts();
+        let arms = parity_arms();
+        let cfg = EngineConfig::default();
+        let retry = RetryPolicy::default();
+        let connector: Arc<Mutex<dyn ServiceConnector>> =
+            Arc::new(Mutex::new(crate::sim::DemoConnector));
+        let exfil_source = crate::sim::DemoExfilSource;
+        let tax_root = temp_root("pet-tax");
+        let tax_store = LootStore::new(&tax_root);
+        let io = EngineIo {
+            hosts: &hosts,
+            connector: &connector,
+            exfil_source: &exfil_source,
+            store: &tax_store,
+            power: PowerState::OnAc,
+        };
+
+        // Duty-loop wiring: after each epoch, feed the newly published
+        // events into the pet on that epoch's clock (events carry no
+        // timestamps — producers publish, consumers observe on the
+        // loop's injected clock).
+        let mut cursor = 0;
+        for now in [T0, T0 + 1, T0 + DEFAULT_SCAN_INTERVAL_S] {
+            orch.step(&catalog, &arms, &scope(), &retry, &cfg, now, &io, &mut bus)
+                .expect("epoch ok");
+            for e in bus.events_since(cursor) {
+                pet.observe(e, now);
+            }
+            cursor = bus.events().len();
+        }
+        std::fs::remove_dir_all(&tax_root).ok();
+
+        // Producer → pet economy: 3 service cracks → crack-tier coins,
+        // and the reward recency is the epoch of the last *rewarding*
+        // event — the first sweep epoch, where all three cracks land
+        // (the rescan epoch is skip-cracked: no new rewards, so the
+        // recency honestly does not move; the engine's own books —
+        // xp/kill-feed — are the reward ledger's contract).
+        assert_eq!(
+            pet.state.coins,
+            3 * (XP_PER_SERVICE_CRACK / pet.policy.coins_per_xp) as i64,
+            "coins mirror the XP ladder, tier-proportional"
+        );
+        assert_eq!(pet.state.last_rewarding_epoch_s, Some(T0));
+
+        // Mood ladder on the injected clock: recent rewarding activity
+        // thrills the pet — committed only after the hysteresis window,
+        // never early, never silent.
+        let t_end = T0 + DEFAULT_SCAN_INTERVAL_S;
+        assert!(
+            pet.tick(t_end, &PowerState::OnAc).is_none(),
+            "pending, not committed"
+        );
+        let transition = pet
+            .tick(t_end + pet.policy.hysteresis_s + 1, &PowerState::OnAc)
+            .expect("commits after the window");
+        assert_eq!(
+            (transition.from, transition.to),
+            (Mood::Content, Mood::Excited)
+        );
+
+        // The committed transition is a spine event (the duty loop
+        // publishes it): tagged JSONL `mood_changed` with both moods.
+        let mood_ev = EngineEvent::MoodChanged {
+            from: transition.from,
+            to: transition.to,
+            reason: transition.reason,
+        };
+        assert_eq!(mood_ev.kind(), "mood_changed");
+        let line: serde_json::Value =
+            serde_json::from_str(&mood_ev.to_jsonl()).expect("valid JSONL");
+        assert_eq!(line["event"], "mood_changed");
+        assert_eq!(line["from"], "content");
+        assert_eq!(line["to"], "excited");
+
+        // Producer → pet-state store: mid-hysteresis bookkeeping is
+        // durable (§8.8) — a restart resumes the same mood history.
+        let root = temp_root("pet-store");
+        let store = StateStore::new(&root);
+        store.save_pet_state(&pet.state).expect("save pet state");
+        let back = store
+            .load_pet_state()
+            .expect("load")
+            .expect("pet state persisted");
+        assert_eq!(back, pet.state);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
     /// Join-seam contract (verification policy §7, parity row 1):
     /// join-driver events → [`JoinLedger`] fold → engine state →
     /// orchestrator gate. While the STA link is down, nothing downstream
