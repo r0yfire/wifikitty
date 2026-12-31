@@ -4,7 +4,9 @@ wifikitty — Notice
 This project builds upon prior art. The following repositories were cloned
 (shallow) into `references/` as design-study material. They are **not** part
 of the distributed wifikitty tree (gitignored). Licenses verified from each
-repo's LICENSE file on 2026-12-30:
+repo's LICENSE file on 2026-12-30 and **re-audited 2026-12-31** (m5-docs:
+all 14 entries re-checked against the files on disk — table unchanged,
+including the two anomalies below).
 
 | Repository | Upstream | License |
 | --- | --- | --- |
@@ -23,9 +25,15 @@ repo's LICENSE file on 2026-12-30:
 | triclops | https://github.com/morepriyam/triclops | MIT (c) 2026 morepriyam |
 | pwnhyve | https://github.com/HonestLocksmith/pwnhyve | MIT (c) 2023 otter |
 
-Implication for wifikitty's own license (to be settled in PROJECT_PLAN.md):
-code *derived from* the GPL-3.0 works (pwnagotchi, kestrel, pwn-companion) or
-the GPL-2.0 work (Sablina) would force a GPL-compatible license, while
-clean-room re-implementation of ideas (pet layer, orchestrator patterns,
-attack playbooks) avoids contamination. Ideas and protocol behavior are not
-copyrightable; copied code is.
+Implication for wifikitty's own license (settled — ADR-0008, accepted):
+wifikitty is **MIT**, and it stays clean of GPL contamination by
+construction: code *derived from* the GPL-3.0 works (pwnagotchi, kestrel,
+pwn-companion) or the GPL-2.0 work (Sablina) would force a GPL-compatible
+license, so **no code from `references/` crosses into `src/` or `plugins/`**
+(the clean-room discipline, enforced by review + CONTRIBUTING). Ideas and
+protocol behavior are not copyrightable; copied code is. The two anomalies
+above are noted for future re-audits: NeuroVulture ships **no LICENSE file**
+(wifikitty studied only its 30 s mood-hysteresis *idea*, never code — treat
+as all-rights-reserved), and Ragnar carries **dual terms** (MIT for the
+Bjorn-derived portions, supplemental terms from Pierre Gode for its own —
+likewise idea-only study).

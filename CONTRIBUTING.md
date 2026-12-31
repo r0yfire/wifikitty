@@ -40,11 +40,15 @@ ruff check plugins tools && mypy && pytest
 python tools/codegen.py --check
 ```
 
-The hardware-free simulation is the fastest way to see the system work:
+The hardware-free demos are the fastest way to see the system work — each
+is a self-checking exit artifact with a byte-stable exit line:
 
 ```sh
-cargo run -- sim        # scripted hunt: scan → capture → crack → reward
-cargo run -- validate   # dump + validate the generated action catalog
+cargo run -- sim          # scripted hunt: scan → capture → crack → reward
+cargo run -- lab          # the unattended autonomous hunt (§9-M3 exit)
+cargo run -- pet          # the 48h pet duty cycle (§9-M4 exit)
+cargo run -- provision    # the provisioning portal flow (§9-M5 exit)
+cargo run -- validate     # dump + validate the generated action catalog
 ```
 
 ## Contributing actions

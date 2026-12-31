@@ -42,4 +42,8 @@ Please **do not** open a public issue for security-sensitive reports.
 | Version | Supported |
 | --- | --- |
 | 0.0.x (M0 skeleton) | best effort |
-| ≥ 0.1.0 (M1+) | yes |
+| ≥ 0.1.0 (release candidate: M1–M5 host-proven) | yes |
+
+The canonical security model — dispatch enforcement, the secrets-hygiene
+audit, fail-closed discipline — is
+[`docs/security-model.md`](docs/security-model.md).
