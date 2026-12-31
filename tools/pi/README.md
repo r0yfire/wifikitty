@@ -97,9 +97,15 @@ production setup (references comparison, 2026-12-31):
   `fix_bootfs.sh` owns the boot side (proven: the gadget enumerated),
   and a duplicate `dtoverlay=dwc2` is a risk.
 
-Deterministic path from here: one more flash cycle —
-`do_flash.sh` → `fix_bootfs.sh` → boot → `set_host_ip.sh` →
-`device_check.sh`. Gotcha: after the MAC change macOS may keep a stale
-"Raspberry Pi USB Gadget" network service from the random-MAC device —
-if `set_host_ip.sh` targets the wrong interface, remove the stale entry
-(System Settings → Network) and re-run.
+The deterministic re-flash cycle ran clean 2026-12-31 and
+**`device_check.sh` now passes end-to-end**: reachable in ~5 s,
+`validate` rc=0 (15-action catalog), `sim` rc=0, and the run is
+**byte-identical between the x86-64 host and the ARMv6 device**
+(stdout: 38 JSONL events; stderr: the `sim ok` + `parity ok`
+summaries) — deterministic end-to-end parity on real hardware
+(kernel 6.18.65+rpt-rpi-v6 armv6l, trixie, Python 3.13.5, usb0 UP
+10.0.0.2/24 with the pinned MAC). Two fixes were needed en route:
+the MAC pinning above, and a zsh word-splitting bug in
+`device_check.sh` itself (`$SSH "…"` never splits in zsh, so the
+probe loop exec'd one giant command name and reported "pi not
+reachable" against a live link — now a function + BatchMode).

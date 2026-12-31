@@ -34,7 +34,14 @@
 - Every milestone's exit demo (`sim`/`engine`/`capture`/`reward`/`lab`/
   `pet`/`provision`) runs hardware-free on the host with byte-stable exit
   lines — the hardware demos reuse the same seams with real drivers bound.
-- **Pending (pi-final-acceptance):** the dwc2 peripheral gadget does not
-  yet enumerate (RNDIS) on the acceptance board — §11 item 1; device-side
-  bindings (monitor driver, STA/portal, ARP, service connector, exfil,
-  e-ink HAT, TLS transport) and the real-hardware §9-M1/M3/M4 exit demos.
+- **Done 2026-12-31 (pi-final-acceptance; §11 items 1–2 CLOSED):** the
+  dwc2 peripheral gadget enumerates (root cause: missing
+  `modules-load=dwc2,g_ether` in cmdline.txt — `fix_bootfs.sh` is now
+  self-contained, e6f320e; cloud-init provisioning hardened and gadget
+  MACs pinned, 645a49b); `device_check.sh` passes end-to-end — ssh to
+  `pi@10.0.0.2` over the usb0 gadget link, on-device `validate` + `sim`
+  rc=0, **byte-identical to the host streams** (kernel
+  6.18.65+rpt-rpi-v6 armv6l, trixie, Python 3.13.5).
+- **Pending (pi-final-acceptance):** device-side bindings (real monitor
+  driver I/O, STA/portal, ARP, service connector, exfil, e-ink HAT, TLS
+  transport — §11 item 3) and the real-hardware §9-M1/M3/M4 exit demos.
