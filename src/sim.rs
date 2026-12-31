@@ -410,6 +410,72 @@ pub fn demo_hosts() -> Vec<FakeHost> {
     ]
 }
 
+/// The demo STA network the join-driver seams join (§8.4/§8.6).
+pub const DEMO_JOIN_SSID: &str = "mesh-home";
+
+/// Scripted join network view for host demos/tests (the join-side analog
+/// of [`FakeRadioDriver`]): `mesh-home` visible and joinable, plus weaker
+/// unprovisioned noise so target selection is exercised. The device binds
+/// the real STA/portal implementation behind the same [`JoinDriver`] trait.
+#[derive(Debug, Default)]
+pub struct DemoJoinView {
+    pub connected: Option<String>,
+    pub portal: bool,
+    pub join_calls: Vec<String>,
+    pub portal_ups: u32,
+}
+
+impl DemoJoinView {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl crate::join::JoinDriver for DemoJoinView {
+    fn link_state(&mut self) -> Result<Option<String>, crate::join::JoinError> {
+        Ok(self.connected.clone())
+    }
+    fn scan_networks(&mut self) -> Result<Vec<crate::join::NetworkInfo>, crate::join::JoinError> {
+        Ok(vec![
+            crate::join::NetworkInfo {
+                ssid: DEMO_JOIN_SSID.into(),
+                rssi_dbm: -40,
+            },
+            crate::join::NetworkInfo {
+                ssid: "neighbor-guest".into(),
+                rssi_dbm: -70,
+            },
+        ])
+    }
+    fn join(&mut self, ssid: &str) -> Result<(), crate::join::JoinError> {
+        self.join_calls.push(ssid.to_string());
+        if self.portal {
+            return Err(crate::join::JoinError::PortalMode);
+        }
+        if ssid != DEMO_JOIN_SSID {
+            return Err(crate::join::JoinError::Unavailable(format!(
+                "network `{ssid}` not joinable in demo view"
+            )));
+        }
+        self.connected = Some(ssid.to_string());
+        Ok(())
+    }
+    fn leave(&mut self) -> Result<(), crate::join::JoinError> {
+        self.connected = None;
+        Ok(())
+    }
+    fn portal_up(&mut self) -> Result<(), crate::join::JoinError> {
+        self.portal = true;
+        self.connected = None;
+        self.portal_ups += 1;
+        Ok(())
+    }
+    fn portal_down(&mut self) -> Result<(), crate::join::JoinError> {
+        self.portal = false;
+        Ok(())
+    }
+}
+
 /// Parity-hunt arms: the join-attack toolkit plus the exfil arm (armed
 /// here — the capture demo keeps it default-off to show the denial).
 pub fn parity_arms() -> Arms {

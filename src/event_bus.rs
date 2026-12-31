@@ -92,6 +92,42 @@ pub enum EngineEvent {
         amount: i32,
         reason: String,
     },
+    // --- join-driver / provisioning seam (§8.1/§8.6, Ragnar wifi_manager
+    // pattern): the managed STA link the post-join loop depends on ---
+    /// A STA join attempt started (the supervisor spent an attempt).
+    JoinStarted {
+        ssid: String,
+    },
+    /// The STA link is up — the post-join loop is unblocked.
+    JoinSucceeded {
+        ssid: String,
+    },
+    /// A join attempt failed: the strike counter grew (budget → portal
+    /// fallback, §8.6).
+    JoinFailed {
+        ssid: String,
+        strikes: u32,
+    },
+    /// The link dropped without a join attempt (lost network).
+    JoinLost {
+        ssid: String,
+    },
+    /// Captive-portal (AP) mode is up: provisioning fallback after the
+    /// join budget was exhausted (or first boot with no saved network).
+    PortalActivated {
+        reason: String,
+    },
+    /// The operator re-provisioned an SSID through the portal: new
+    /// credentials, strike budget reset — auto-rejoin follows.
+    Reprovisioned {
+        ssid: String,
+    },
+    /// The post-join orchestrator ran while the STA link was down
+    /// (parity row 1: Bjorn's `is_wifi_connected()` gate) — nothing
+    /// downstream may run without a join.
+    JoinGateBlocked {
+        reason: String,
+    },
     // --- post-join network attack pipeline (docs/bjorn-parity.md) ---
     HostsDiscovered {
         hosts: usize,
@@ -130,6 +166,13 @@ impl EngineEvent {
             EngineEvent::CrackSync { .. } => "crack_sync",
             EngineEvent::Reward { .. } => "reward",
             EngineEvent::PetXp { .. } => "pet_xp",
+            EngineEvent::JoinStarted { .. } => "join_started",
+            EngineEvent::JoinSucceeded { .. } => "join_succeeded",
+            EngineEvent::JoinFailed { .. } => "join_failed",
+            EngineEvent::JoinLost { .. } => "join_lost",
+            EngineEvent::PortalActivated { .. } => "portal_activated",
+            EngineEvent::Reprovisioned { .. } => "reprovisioned",
+            EngineEvent::JoinGateBlocked { .. } => "join_gate_blocked",
             EngineEvent::HostsDiscovered { .. } => "hosts_discovered",
             EngineEvent::VulnFindings { .. } => "vuln_findings",
             EngineEvent::ServiceCracked { .. } => "service_cracked",
@@ -359,6 +402,16 @@ mod tests {
                 amount: 1,
                 reason: "r".into(),
             },
+            EngineEvent::JoinStarted { ssid: "b".into() },
+            EngineEvent::JoinSucceeded { ssid: "b".into() },
+            EngineEvent::JoinFailed {
+                ssid: "b".into(),
+                strikes: 1,
+            },
+            EngineEvent::JoinLost { ssid: "b".into() },
+            EngineEvent::PortalActivated { reason: "r".into() },
+            EngineEvent::Reprovisioned { ssid: "b".into() },
+            EngineEvent::JoinGateBlocked { reason: "r".into() },
             EngineEvent::HostsDiscovered { hosts: 0 },
             EngineEvent::VulnFindings {
                 host: "h".into(),
@@ -373,7 +426,7 @@ mod tests {
                 bytes: 0,
             },
         ];
-        assert_eq!(samples.len(), 19, "every EngineEvent variant is covered");
+        assert_eq!(samples.len(), 26, "every EngineEvent variant is covered");
         for ev in &samples {
             let parsed: serde_json::Value =
                 serde_json::from_str(&ev.to_jsonl()).expect("valid JSONL");

@@ -19,6 +19,7 @@ use wifikitty::crack_sync::{ClosureBackend, CrackSyncPipeline, ManualBackend};
 use wifikitty::dispatch::{RetryPolicy, ScopePolicy};
 use wifikitty::engine::{demo_oracle, EngineConfig, Orchestrator, DEFAULT_SCAN_INTERVAL_S};
 use wifikitty::event_bus::{EngineEvent, EventBus};
+use wifikitty::join::{JoinLedger, JoinSupervisor};
 use wifikitty::manifest::ManifestState;
 use wifikitty::rewards::{RewardLedger, XP_PER_CRACK};
 use wifikitty::sim::{self, FakeRadioDriver};
@@ -133,10 +134,50 @@ fn cmd_engine() -> ExitCode {
                 .consume(event, sim::DEMO_NOW_EPOCH_S);
         });
     }
-    // Three epochs: full sweep, idle tick (intervals not due → cooldown /
-    // skip-cracked behavior), then a due rescan.
+    // Join-driver seam (§8.4/§8.6): the supervisor drives the STA link
+    // through the injected network view; the JoinLedger folds its events
+    // into the engine state the orchestrator gates on (parity row 1:
+    // Bjorn's `is_wifi_connected()`).
+    let mut joiner = JoinSupervisor::new();
+    joiner.provision(sim::DEMO_JOIN_SSID);
+    let mut view = sim::DemoJoinView::new();
+    let join_ledger = Arc::new(Mutex::new(JoinLedger::default()));
+    {
+        let sink = join_ledger.clone();
+        bus.subscribe(move |event: &EngineEvent| {
+            sink.lock().expect("join ledger").consume(event);
+        });
+    }
     let t0 = sim::DEMO_NOW_EPOCH_S;
-    for now in [t0, t0 + 1, t0 + DEFAULT_SCAN_INTERVAL_S] {
+    // Epoch 0 runs while the link is still down: the join gate blocks it
+    // (auditable, never silent), then the supervisor joins and the fold
+    // unblocks the loop.
+    if let Err(e) = orch.step(
+        &catalog,
+        &arms,
+        &scope,
+        &retry,
+        &cfg,
+        t0,
+        &hosts,
+        &demo_oracle,
+        &mut bus,
+    ) {
+        eprintln!("engine failed: {e}");
+        return ExitCode::FAILURE;
+    }
+    if let Err(e) = joiner.sync(&mut view, &mut bus) {
+        eprintln!("engine failed: join supervisor: {e}");
+        return ExitCode::FAILURE;
+    }
+    orch.join = join_ledger.lock().expect("join ledger").state().clone();
+    if !orch.join.is_joined() {
+        eprintln!("engine failed: join gate never opened (fold disagrees)");
+        return ExitCode::FAILURE;
+    }
+    // Three joined epochs: full sweep, idle tick (intervals not due →
+    // cooldown / skip-cracked behavior), then a due rescan.
+    for now in [t0 + 1, t0 + 2, t0 + DEFAULT_SCAN_INTERVAL_S] {
         if let Err(e) = orch.step(
             &catalog,
             &arms,
@@ -155,6 +196,22 @@ fn cmd_engine() -> ExitCode {
     for event in bus.events() {
         let line = serde_json::to_string(event).expect("event serialization");
         println!("{line}");
+    }
+    // Join-seam self-check: the gate blocked exactly once (the unjoined
+    // epoch), and the join events arrived in honest order.
+    let kinds: Vec<&str> = bus.events().iter().map(|e| e.kind()).collect();
+    let blocked = kinds.iter().filter(|k| **k == "join_gate_blocked").count();
+    let started = kinds.iter().position(|k| *k == "join_started");
+    let succeeded = kinds.iter().position(|k| *k == "join_succeeded");
+    let order_ok = match (started, succeeded) {
+        (Some(a), Some(b)) => a < b,
+        _ => false,
+    };
+    if blocked != 1 || !order_ok {
+        eprintln!(
+            "engine failed: join gate/join event sequence wrong (blocked={blocked}, started={started:?}, succeeded={succeeded:?})"
+        );
+        return ExitCode::FAILURE;
     }
     // Wiring self-check: the reward/pet consumer must agree with the
     // engine's own books, and the §8.8 state + audit must be on disk.

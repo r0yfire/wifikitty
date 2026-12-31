@@ -21,6 +21,7 @@ use crate::dispatch::{
     self, Arms, Decision, DispatchRequest, DispatchState, RetryPolicy, ScopePolicy,
 };
 use crate::event_bus::{EngineEvent, EventBus};
+use crate::join::JoinState;
 use crate::rewards::XP_PER_SERVICE_CRACK;
 use crate::sim::FakeHost;
 use crate::state_store::{store_at, EngineState, ENGINE_STATE_VERSION};
@@ -89,6 +90,11 @@ pub fn demo_oracle(host: &str, service: &str) -> bool {
 #[derive(Debug, Default)]
 pub struct Orchestrator {
     pub state: DispatchState,
+    /// The STA link state the attack loop gates on (parity row 1:
+    /// Bjorn's `is_wifi_connected()`). Folded from the join-driver's
+    /// event stream by [`crate::join::JoinLedger`]; `Default` = not
+    /// joined (fail closed: an unknown link never unblocks the loop).
+    pub join: JoinState,
     last_scan: Option<u64>,
     last_vuln: HashMap<String, u64>,
     pub identified: HashSet<String>,
@@ -130,6 +136,17 @@ impl Orchestrator {
         oracle: &dyn Fn(&str, &str) -> bool,
         bus: &mut EventBus,
     ) -> Result<(), String> {
+        // 0. WiFi-join gate (parity row 1, Bjorn `is_wifi_connected()`):
+        //    nothing downstream may run without a STA link. The gate
+        //    state is folded from the join-driver's events (§8.4/§8.6);
+        //    blocked epochs are auditable, never silent.
+        if !self.join.is_joined() {
+            bus.publish(EngineEvent::JoinGateBlocked {
+                reason: format!("STA link down (mode={})", self.join.mode),
+            });
+            return self.persist(cfg, bus, now, arms);
+        }
+
         // 1. Scheduled discovery (Bjorn scan_interval). No inventory → the
         //    epoch ends: nothing downstream may run without a scan.
         let scan_due = self
@@ -429,6 +446,7 @@ mod tests {
 
     fn run_three_epochs(catalog: &Catalog, cfg: &EngineConfig) -> (Orchestrator, Vec<EngineEvent>) {
         let mut orch = Orchestrator::new();
+        orch.join = JoinState::joined("mesh-home"); // joined precondition
         let mut bus = EventBus::new();
         let hosts = demo_hosts();
         let arms = parity_arms();
@@ -495,6 +513,7 @@ mod tests {
     fn engine_never_touches_blacklisted_hosts() {
         let catalog = Catalog::load_generated().expect("generated catalog");
         let mut orch = Orchestrator::new();
+        orch.join = JoinState::joined("mesh-home");
         let mut bus = EventBus::new();
         orch.step(
             &catalog,
@@ -526,6 +545,7 @@ mod tests {
             ..EngineConfig::default()
         };
         let mut orch = Orchestrator::new();
+        orch.join = JoinState::joined("mesh-home");
         let mut bus = EventBus::new();
         orch.step(
             &catalog,
@@ -578,6 +598,7 @@ mod tests {
         });
 
         let mut orch = Orchestrator::new();
+        orch.join = JoinState::joined("mesh-home");
         let arms = parity_arms();
         let hosts = demo_hosts();
         for now in [T0, T0 + 1, T0 + DEFAULT_SCAN_INTERVAL_S] {
@@ -643,5 +664,93 @@ mod tests {
             assert_eq!(line["event"], ev.kind(), "audit order must match bus");
         }
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Join-seam contract (verification policy §7, parity row 1):
+    /// join-driver events → [`JoinLedger`] fold → engine state →
+    /// orchestrator gate. While the STA link is down, nothing downstream
+    /// runs; once the join events land, the loop unblocks and runs the
+    /// full pipeline. The gate state is *only* ever what the fold says —
+    /// the producer (supervisor) and consumer (orchestrator) provably
+    /// agree through the event log.
+    #[test]
+    fn join_events_fold_into_engine_state_and_gate_the_loop() {
+        use crate::join::{JoinLedger, JoinSupervisor};
+        use crate::sim::{DemoJoinView, DEMO_JOIN_SSID};
+
+        let catalog = Catalog::load_generated().expect("generated catalog");
+        let mut orch = Orchestrator::new(); // default: not joined (fail closed)
+        let mut bus = EventBus::new();
+        let join_ledger = Arc::new(Mutex::new(JoinLedger::default()));
+        {
+            let sink = join_ledger.clone();
+            bus.subscribe(move |e: &EngineEvent| sink.lock().expect("fold").consume(e));
+        }
+        let hosts = demo_hosts();
+        let arms = parity_arms();
+        let cfg = EngineConfig::default();
+        let retry = RetryPolicy::default();
+
+        // Unjoined epoch: the gate blocks — no discovery, no attacks, no
+        // XP; the block is published (auditable, never silent).
+        orch.step(
+            &catalog,
+            &arms,
+            &scope(),
+            &retry,
+            &cfg,
+            T0,
+            &hosts,
+            &demo_oracle,
+            &mut bus,
+        )
+        .expect("blocked epoch is ok");
+        let kinds: Vec<&str> = bus.events().iter().map(|e| e.kind()).collect();
+        assert_eq!(
+            kinds.iter().filter(|k| **k == "join_gate_blocked").count(),
+            1,
+            "the unjoined epoch is blocked exactly once"
+        );
+        assert!(
+            !kinds.contains(&"hosts_discovered"),
+            "no discovery without a join"
+        );
+        assert_eq!(orch.xp, 0, "no reward without a join");
+        assert!(orch.identified.is_empty(), "no attacks without a join");
+
+        // The supervisor joins through the injected view; the events fold
+        // into the engine state the gate reads.
+        let mut joiner = JoinSupervisor::new();
+        joiner.provision(DEMO_JOIN_SSID);
+        let mut view = DemoJoinView::new();
+        joiner.sync(&mut view, &mut bus).expect("join sync");
+        orch.join = join_ledger.lock().expect("fold").state().clone();
+        assert!(orch.join.is_joined(), "fold agrees with the producer");
+        assert_eq!(orch.join.ssid.as_deref(), Some(DEMO_JOIN_SSID));
+
+        // Joined epoch: the gate opens and the full pipeline runs.
+        orch.step(
+            &catalog,
+            &arms,
+            &scope(),
+            &retry,
+            &cfg,
+            T0 + 1,
+            &hosts,
+            &demo_oracle,
+            &mut bus,
+        )
+        .expect("joined epoch ok");
+        let kinds: Vec<&str> = bus.events().iter().map(|e| e.kind()).collect();
+        assert!(
+            kinds.contains(&"hosts_discovered"),
+            "discovery runs once joined"
+        );
+        assert!(!orch.identified.is_empty(), "the identify pass ran");
+        assert_eq!(
+            kinds.iter().filter(|k| **k == "join_gate_blocked").count(),
+            1,
+            "the gate never blocks a joined loop"
+        );
     }
 }
