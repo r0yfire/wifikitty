@@ -1,13 +1,14 @@
 //! Hardware-free simulation harness (PROJECT_PLAN.md §7 / §9-M0 exit demo).
 //!
-//! Fake APs, PMF-aware lever selection, verified fake captures, manifest
-//! transitions, dispatch gating, and a fake cracker — the whole
-//! capture/reward loop runs under `cargo test` and `cargo run -- sim` with
-//! zero hardware. The parity hunt (§docs/bjorn-parity.md) additionally runs
-//! the post-join network-attack pipeline: discover → identify → vuln-scan →
-//! brute-force (port-conditioned) → exfil → loot, exercising every dispatch
-//! gate. Later milestones extend the fakes (fake radio-driver backend per
-//! ADR-0003); the contracts stay the same.
+//! Fake APs behind a scripted [`RadioDriver`] implementation (the ADR-0003
+//! seam), verified capture acceptance, manifest transitions, dispatch
+//! gating, and a fake cracker — the whole capture/reward loop runs under
+//! `cargo test` and `cargo run -- sim` with zero hardware. The parity hunt
+//! (§docs/bjorn-parity.md) additionally runs the post-join network-attack
+//! pipeline: discover → identify → vuln-scan → brute-force
+//! (port-conditioned) → exfil → loot, exercising every dispatch gate. The
+//! real monitor-mode driver implements the same [`RadioDriver`] contracts
+//! later (§9-M1); contract tests pin both sides of every seam (§7).
 
 use serde::Serialize;
 
@@ -16,6 +17,10 @@ use crate::dispatch::{
     self, Arms, Decision, DispatchRequest, DispatchState, RetryPolicy, ScopePolicy,
 };
 use crate::manifest::{CaptureQuality, ManifestStore};
+use crate::radio::{
+    accept_capture, select_lever, BssInfo, CaptureEvidence, Lever, RadioDriver, RadioError,
+    RadioPhase,
+};
 
 /// Fixed clock for deterministic demos and tests.
 pub const DEMO_NOW_EPOCH_S: u64 = 1_700_000_000;
@@ -54,6 +59,11 @@ pub enum SimEvent {
         bssid: String,
         quality: &'static str,
     },
+    /// Evidence failed verified acceptance (§8.3): rejected before the
+    /// manifest — no false-positive reward.
+    CaptureRejected {
+        bssid: String,
+    },
     ManifestAppended {
         bssid: String,
     },
@@ -90,32 +100,113 @@ pub enum SimEvent {
     },
 }
 
-/// PMF-aware lever selection (ADR-0006): quiet association where possible,
-/// CSA-lure where PMF/802.11w suppresses the usual tools.
+/// PMF-aware lever selection (ADR-0006) — delegates to the single policy
+/// source [`select_lever`] so sim and real capture loops cannot drift.
 pub fn pick_lever(ap: &FakeAp) -> &'static str {
-    if ap.pmf {
-        "csa_lure"
-    } else {
-        "quiet_assoc"
-    }
+    select_lever(ap.pmf).name()
 }
 
-/// Map a lever to its catalog action id.
+/// Map a lever name to its catalog action id (codegen-enforced catalog).
 pub fn lever_action(lever: &str) -> &'static str {
-    match lever {
-        "csa_lure" => "capture.deauth_csa",
-        "quiet_assoc" => "capture.pmkid_quiet_assoc",
-        _ => "capture.pmkid_quiet_assoc",
+    Lever::from_name(lever).map_or("capture.pmkid_quiet_assoc", |l| l.action_id())
+}
+
+/// Scripted fake radio driver (the ADR-0003 seam): monitor-mode behavior
+/// over [`FakeAp`]s. Real hardware drivers implement [`RadioDriver`] over a
+/// monitor interface under a watchdog; the contracts — phase gating, scan
+/// output, evidence shape — are identical, which is the point of the seam.
+#[derive(Debug)]
+pub struct FakeRadioDriver {
+    aps: Vec<FakeAp>,
+    phase: RadioPhase,
+}
+
+impl FakeRadioDriver {
+    pub fn new(aps: Vec<FakeAp>) -> Self {
+        Self {
+            aps,
+            phase: RadioPhase::Monitor,
+        }
+    }
+
+    /// Scripted evidence for one lever on one BSS: deterministic per
+    /// (lever, PMF, client-presence) so contract tests can pin the wiring.
+    /// Stimulus levers never fabricate handshakes without clients; PMKID
+    /// solicitation is client-free by design; passive listening only
+    /// overhears background frames.
+    fn evidence_for(&self, lever: Lever, ap: &FakeAp) -> CaptureEvidence {
+        let mut ev = CaptureEvidence {
+            bssid: ap.bssid.clone(),
+            ssid: ap.ssid.clone(),
+            channel: ap.channel,
+            pmf: ap.pmf,
+            ..CaptureEvidence::default()
+        };
+        match lever {
+            Lever::PmkidSolicit => ev.pmkid_count = 1,
+            Lever::Passive => ev.partial_frames = 4,
+            Lever::QuietAssoc | Lever::CsaLure => {
+                if ap.pmf {
+                    // 802.11w suppresses deauth-style elicitation: the
+                    // association-level capture yields PMKIDs.
+                    ev.pmkid_count = 1;
+                } else if ap.clients > 0 {
+                    // A client completes the 4-way exchange → full M1+M2.
+                    ev.eapol_m1 = true;
+                    ev.eapol_m2 = true;
+                } else {
+                    ev.partial_frames = 2;
+                }
+            }
+            Lever::QosNull => {
+                if ap.clients > 0 {
+                    ev.eapol_m1 = true;
+                    ev.eapol_m2 = true;
+                } else {
+                    ev.partial_frames = 2;
+                }
+            }
+        }
+        ev
     }
 }
 
-/// Fake capture result: PMF targets yield PMKIDs via the CSA lure,
-/// non-PMF targets yield full EAPOL handshakes via quiet association.
-fn fake_capture_quality(ap: &FakeAp) -> CaptureQuality {
-    if ap.pmf {
-        CaptureQuality::Pmkid
-    } else {
-        CaptureQuality::Eapol
+impl RadioDriver for FakeRadioDriver {
+    fn phase(&self) -> RadioPhase {
+        self.phase
+    }
+
+    fn set_phase(&mut self, phase: RadioPhase) {
+        self.phase = phase;
+    }
+
+    fn scan(&mut self) -> Result<Vec<BssInfo>, RadioError> {
+        if self.phase != RadioPhase::Monitor {
+            return Err(RadioError::WrongPhase(self.phase));
+        }
+        Ok(self
+            .aps
+            .iter()
+            .map(|ap| BssInfo {
+                bssid: ap.bssid.clone(),
+                ssid: ap.ssid.clone(),
+                channel: ap.channel,
+                pmf: ap.pmf,
+                clients: ap.clients,
+            })
+            .collect())
+    }
+
+    fn apply_lever(&mut self, lever: Lever, bssid: &str) -> Result<CaptureEvidence, RadioError> {
+        if self.phase != RadioPhase::Monitor {
+            return Err(RadioError::WrongPhase(self.phase));
+        }
+        let ap = self
+            .aps
+            .iter()
+            .find(|a| a.bssid == bssid)
+            .ok_or_else(|| RadioError::UnknownBssid(bssid.to_string()))?;
+        Ok(self.evidence_for(lever, ap))
     }
 }
 
@@ -220,29 +311,32 @@ pub fn run_scripted_hunt(catalog: &Catalog, aps: &[FakeAp]) -> SimOutput {
 
     events.push(SimEvent::Scan { aps: aps.len() });
 
-    // --- L2 capture phase (monitor mode) ---
-    for ap in aps {
+    // --- L2 capture phase (monitor mode) through the radio-driver seam ---
+    let mut driver = FakeRadioDriver::new(aps.to_vec());
+    // The driver is fresh (monitor phase) and the BSS list is fixed, so
+    // the scan cannot fail here.
+    let bsses = driver.scan().expect("monitor-phase scan");
+    for bss in &bsses {
         // Pre-scan client gate: skip APs with no observed clients.
-        if ap.clients == 0 {
+        if bss.clients == 0 {
             events.push(SimEvent::SkippedNoClients {
-                bssid: ap.bssid.clone(),
+                bssid: bss.bssid.clone(),
             });
             continue;
         }
-        let lever = pick_lever(ap);
+        let lever = select_lever(bss.pmf);
         events.push(SimEvent::LeverSelected {
-            bssid: ap.bssid.clone(),
-            lever,
+            bssid: bss.bssid.clone(),
+            lever: lever.name(),
         });
-        let action = lever_action(lever);
         let ok = dispatch(
             catalog,
             &arms,
             &scope,
             &retry,
             &mut state,
-            action,
-            serde_json::json!({"bssid": ap.bssid, "channel": ap.channel}),
+            lever.action_id(),
+            serde_json::json!({"bssid": bss.bssid, "channel": bss.channel}),
             now,
             None,
             &mut events,
@@ -250,23 +344,35 @@ pub fn run_scripted_hunt(catalog: &Catalog, aps: &[FakeAp]) -> SimOutput {
         if !ok {
             continue;
         }
-        let quality = fake_capture_quality(ap);
-        events.push(SimEvent::CaptureVerified {
-            bssid: ap.bssid.clone(),
-            quality: match quality {
-                CaptureQuality::Pmkid => "pmkid",
-                CaptureQuality::Eapol => "eapol",
-                CaptureQuality::Partial => "partial",
-            },
-        });
-        manifest.record_capture(&ap.bssid, &ap.ssid, ap.channel, ap.pmf, quality, now);
-        events.push(SimEvent::ManifestAppended {
-            bssid: ap.bssid.clone(),
-        });
-        if arms.is_armed("crack_upload") && manifest.mark_submitted(&ap.bssid, now).is_ok() {
-            events.push(SimEvent::Submitted {
-                bssid: ap.bssid.clone(),
-            });
+        // Driver output → verified acceptance → manifest: unverified
+        // evidence is rejected here and never recorded (§8.3).
+        let evidence = driver
+            .apply_lever(lever, &bss.bssid)
+            .expect("bssid came from this driver's own scan");
+        match accept_capture(&evidence) {
+            None => events.push(SimEvent::CaptureRejected {
+                bssid: bss.bssid.clone(),
+            }),
+            Some(quality) => {
+                events.push(SimEvent::CaptureVerified {
+                    bssid: bss.bssid.clone(),
+                    quality: match quality {
+                        CaptureQuality::Pmkid => "pmkid",
+                        CaptureQuality::Eapol => "eapol",
+                        CaptureQuality::Partial => "partial",
+                    },
+                });
+                manifest.record_capture(&bss.bssid, &bss.ssid, bss.channel, bss.pmf, quality, now);
+                events.push(SimEvent::ManifestAppended {
+                    bssid: bss.bssid.clone(),
+                });
+                if arms.is_armed("crack_upload") && manifest.mark_submitted(&bss.bssid, now).is_ok()
+                {
+                    events.push(SimEvent::Submitted {
+                        bssid: bss.bssid.clone(),
+                    });
+                }
+            }
         }
     }
 
@@ -766,6 +872,192 @@ mod tests {
         };
         assert_eq!(pick_lever(&pmf), "csa_lure");
         assert_eq!(pick_lever(&open), "quiet_assoc");
+    }
+
+    /// M1 contract (PROJECT_PLAN §7/§8.3): driver output → verified capture
+    /// acceptance → manifest, wired end-to-end through the seam; the graded
+    /// quality survives the durable JSONL round-trip the manifest consumers
+    /// read.
+    #[test]
+    fn driver_evidence_flows_to_verified_manifest() {
+        let mut driver = FakeRadioDriver::new(demo_aps());
+        let bsses = driver.scan().expect("monitor-phase scan");
+        assert_eq!(bsses.len(), 3);
+        let mut manifest = ManifestStore::new();
+        for bss in &bsses {
+            let lever = select_lever(bss.pmf);
+            let evidence = driver.apply_lever(lever, &bss.bssid).expect("known bssid");
+            let quality = accept_capture(&evidence).expect("demo APs yield usable evidence");
+            manifest.record_capture(
+                &bss.bssid,
+                &bss.ssid,
+                bss.channel,
+                bss.pmf,
+                quality,
+                DEMO_NOW_EPOCH_S,
+            );
+        }
+        // The PMF cafe grades PMKID (deauth suppressed → association-level
+        // elicitation), the open home grades a full handshake, and the
+        // client-less lab AP grades partial.
+        assert_eq!(
+            manifest.get("02:aa:bb:00:00:02").expect("cafe").quality,
+            CaptureQuality::Pmkid
+        );
+        assert_eq!(
+            manifest.get("02:aa:bb:00:00:01").expect("home").quality,
+            CaptureQuality::Eapol
+        );
+        assert_eq!(
+            manifest.get("02:aa:bb:00:00:03").expect("lab").quality,
+            CaptureQuality::Partial
+        );
+        // Grading survives the durable round-trip.
+        let parsed = ManifestStore::from_jsonl(&manifest.to_jsonl()).expect("roundtrip");
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(
+            parsed.get("02:aa:bb:00:00:02").unwrap().quality,
+            CaptureQuality::Pmkid
+        );
+        assert_eq!(
+            parsed.get("02:aa:bb:00:00:01").unwrap().quality,
+            CaptureQuality::Eapol
+        );
+    }
+
+    /// No false positives (§8.3): unverified evidence is rejected before the
+    /// manifest; stimulus levers never fabricate handshakes without clients;
+    /// unknown BSSIDs fail closed.
+    #[test]
+    fn unverified_evidence_never_reaches_manifest() {
+        // Empty evidence → rejected, not a manifest row.
+        assert!(accept_capture(&CaptureEvidence::default()).is_none());
+        // A lone EAPOL M1 (no M2) is not a verified handshake.
+        let m1_only = CaptureEvidence {
+            eapol_m1: true,
+            ..Default::default()
+        };
+        assert!(accept_capture(&m1_only).is_none());
+        // Partial-only evidence grades Partial — recordable, never XP-tier.
+        let partial = CaptureEvidence {
+            partial_frames: 3,
+            ..Default::default()
+        };
+        assert_eq!(accept_capture(&partial), Some(CaptureQuality::Partial));
+        // Driver level: a stimulus lever on the client-less AP only
+        // overhears background frames — no fabricated handshake.
+        let mut driver = FakeRadioDriver::new(demo_aps());
+        let ev = driver
+            .apply_lever(Lever::QosNull, "02:aa:bb:00:00:03")
+            .expect("known bssid");
+        assert!(!ev.eapol_m1 && !ev.eapol_m2);
+        assert_eq!(accept_capture(&ev), Some(CaptureQuality::Partial));
+        // Unknown BSSIDs fail closed.
+        assert!(matches!(
+            driver.apply_lever(Lever::Passive, "02:aa:bb:00:00:ff"),
+            Err(RadioError::UnknownBssid(_))
+        ));
+    }
+
+    /// Every lever maps to a catalog action enforced by the single dispatch
+    /// gate (codegen→Rust contract): transmit levers fail closed without
+    /// their arm; passive is receive-only and always available.
+    #[test]
+    fn every_lever_dispatches_through_the_gate() {
+        let catalog = Catalog::load_generated().expect("generated catalog");
+        let scope = ScopePolicy::default();
+        let retry = RetryPolicy::default();
+        for lever in Lever::ALL {
+            let spec = catalog
+                .get(lever.action_id())
+                .unwrap_or_else(|| panic!("{} missing from catalog", lever.action_id()));
+            let params = serde_json::json!({"bssid": "02:aa:bb:00:00:01", "channel": 6});
+            // Unarmed: transmit levers fail closed; passive is ungated.
+            let mut state = DispatchState::default();
+            let req = DispatchRequest {
+                action_id: lever.action_id(),
+                params: serde_json::from_value(params.clone()).expect("valid params"),
+                ssid: None,
+                rssi: None,
+                open_ports: None,
+            };
+            let decision = dispatch::check(
+                &catalog,
+                &Arms::default(),
+                &scope,
+                &retry,
+                &mut state,
+                req,
+                DEMO_NOW_EPOCH_S,
+                30,
+                1_000,
+            );
+            match lever {
+                Lever::Passive => {
+                    assert!(decision.is_allowed(), "passive is receive-only: ungated")
+                }
+                _ => {
+                    let Decision::Denied(reason) = &decision else {
+                        panic!("{lever} must fail closed without its arm");
+                    };
+                    assert!(
+                        reason.contains("requires arm"),
+                        "unexpected denial: {reason}"
+                    );
+                }
+            }
+            // Armed with the spec's declared arm, the same request flows.
+            if let Some(arm) = &spec.arm_required {
+                let armed = Arms::new([arm.clone()]);
+                let mut state2 = DispatchState::default();
+                let req2 = DispatchRequest {
+                    action_id: lever.action_id(),
+                    params: serde_json::from_value(params).expect("valid params"),
+                    ssid: None,
+                    rssi: None,
+                    open_ports: None,
+                };
+                assert!(
+                    dispatch::check(
+                        &catalog,
+                        &armed,
+                        &scope,
+                        &retry,
+                        &mut state2,
+                        req2,
+                        DEMO_NOW_EPOCH_S,
+                        30,
+                        1_000
+                    )
+                    .is_allowed(),
+                    "{} must dispatch once its arm `{arm}` is set",
+                    lever.action_id()
+                );
+            }
+        }
+    }
+
+    /// §8.2 time-slicing contract: capture work fails closed outside the
+    /// monitor phase — the decider owns phase transitions, the driver never
+    /// silently does the wrong thing.
+    #[test]
+    fn capture_fails_closed_outside_monitor_phase() {
+        let mut driver = FakeRadioDriver::new(demo_aps());
+        assert_eq!(driver.phase(), RadioPhase::Monitor);
+        driver.set_phase(RadioPhase::Managed);
+        assert!(matches!(
+            driver.scan(),
+            Err(RadioError::WrongPhase(RadioPhase::Managed))
+        ));
+        assert!(matches!(
+            driver.apply_lever(Lever::QuietAssoc, "02:aa:bb:00:00:01"),
+            Err(RadioError::WrongPhase(RadioPhase::Managed))
+        ));
+        driver.set_phase(RadioPhase::Monitor);
+        assert!(driver.scan().is_ok());
+        assert!(driver
+            .apply_lever(Lever::QuietAssoc, "02:aa:bb:00:00:01")
+            .is_ok());
     }
 
     #[test]
