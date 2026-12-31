@@ -7,7 +7,7 @@
 //! capture acceptance (ADR-0003/0006, §8.3), pre-scan gating, per-target
 //! cracked-result manifests (ADR-0004), the reward/pet event consumer
 //! and the §8.7 pet persona (mood ladder + coin economy + comment
-//! ladder, ADR-0004/0005),
+//! ladder + e-ink face service, ADR-0004/0005),
 //! and a hardware-free simulation harness
 //! (PROJECT_PLAN.md §7). No hardware I/O, no display, no network:
 //! everything here runs under `cargo test` on a laptop.
@@ -20,6 +20,7 @@ pub mod comment;
 pub mod crack_sync;
 pub mod discovery;
 pub mod dispatch;
+pub mod eink;
 pub mod engine;
 pub mod event_bus;
 pub mod genes;

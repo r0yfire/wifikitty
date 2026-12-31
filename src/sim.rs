@@ -454,6 +454,44 @@ impl ExfilSource for DemoExfilSource {
     }
 }
 
+/// Fake e-ink surface (the display-side analog of the other demo
+/// fakes): records every rendered frame byte-identically;
+/// [`FakeEinkSurface::with_broken`] is the fail-closed case. The
+/// device binds the target e-ink HAT behind the same
+/// [`crate::eink::EinkDriver`] trait — the contracts are identical,
+/// which is the point of the seam.
+#[derive(Debug, Default)]
+pub struct FakeEinkSurface {
+    /// Every frame the driver accepted, in order.
+    pub frames: Vec<crate::eink::Face>,
+    broken: bool,
+}
+
+impl FakeEinkSurface {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Driver variant that malfunctions on every call (the fail-closed
+    /// case: an `Err` value, never a partial frame log).
+    pub fn with_broken() -> Self {
+        FakeEinkSurface {
+            broken: true,
+            ..Self::default()
+        }
+    }
+}
+
+impl crate::eink::EinkDriver for FakeEinkSurface {
+    fn render(&mut self, face: &crate::eink::Face) -> Result<(), crate::eink::EinkError> {
+        if self.broken {
+            return Err(crate::eink::EinkError::Unavailable("panel down".into()));
+        }
+        self.frames.push(face.clone());
+        Ok(())
+    }
+}
+
 /// Scripted discovery network view (the discovery-side analog of
 /// [`FakeRadioDriver`]/[`DemoJoinView`]): the ARP table and port scans
 /// match [`demo_hosts`] (the same scripted network the attack pipeline
