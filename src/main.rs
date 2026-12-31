@@ -1,6 +1,8 @@
-//! wifikitty CLI — M0 skeleton + M3-first engine demo.
+//! wifikitty CLI — M0 skeleton + M1 capture engine + M3-first engine demo.
 //!
 //! `wifikitty sim`      run the hardware-free scripted hunt (JSONL events)
+//! `wifikitty capture`  run the M1 headless capture engine across epochs,
+//!                      with a simulated reboot resumed from disk (§9-M1)
 //! `wifikitty engine`   run the orchestrator loop over the fake network
 //! `wifikitty validate` load + validate the generated action catalog
 //! `wifikitty help`     usage
@@ -8,12 +10,15 @@
 use std::process::ExitCode;
 
 use std::sync::{Arc, Mutex};
+use wifikitty::capture_engine::{CaptureConfig, CaptureEngine};
 use wifikitty::catalog::Catalog;
 use wifikitty::dispatch::{RetryPolicy, ScopePolicy};
 use wifikitty::engine::{demo_oracle, EngineConfig, Orchestrator, DEFAULT_SCAN_INTERVAL_S};
 use wifikitty::event_bus::{EngineEvent, EventBus};
-use wifikitty::rewards::RewardLedger;
-use wifikitty::sim;
+use wifikitty::manifest::ManifestState;
+use wifikitty::rewards::{RewardLedger, XP_PER_CRACK};
+use wifikitty::sim::{self, FakeRadioDriver};
+use wifikitty::state_store::store_at;
 
 fn cmd_validate() -> ExitCode {
     match Catalog::load_generated() {
@@ -214,14 +219,177 @@ fn cmd_engine() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// §9-M1 host-side exit demo: the headless capture engine runs a full
+/// multi-epoch loop — scan → pre-scan gating → lever work → verified
+/// acceptance → durable manifest → submit → crack-sync → reward — with
+/// §8.8 durability, then "reboots" (resumes from disk) and continues
+/// without double-counting. Zero surfaces attached throughout: the exit
+/// criterion is that the engine passes with no display/UI consumers.
+fn cmd_capture() -> ExitCode {
+    let fail = |msg: String| -> ExitCode {
+        eprintln!("capture failed: {msg}");
+        ExitCode::FAILURE
+    };
+    let catalog = match Catalog::load_generated() {
+        Ok(c) => c,
+        Err(e) => return fail(format!("catalog invalid: {e}")),
+    };
+    // §8.8 layout under one data root: manifests/ + state/ + logs/.
+    let root = std::path::PathBuf::from("target/capture-demo");
+    // Demo sandbox: reset for a deterministic run. (The engine itself
+    // treats this root as durable state — the reset is the demo's, not
+    // the engine's; `CaptureEngine::load` resume semantics are proven
+    // by the restart self-check below and the cargo tests.)
+    let _ = std::fs::remove_dir_all(&root);
+    let cfg = CaptureConfig {
+        state_dir: Some(root.clone()),
+        ..Default::default()
+    };
+    let store = store_at(&root);
+    let aps = sim::demo_aps();
+    let arms = sim::demo_arms();
+    let scope = ScopePolicy::default();
+    let retry = RetryPolicy::default();
+    let oracle = |bssid: &str| aps.iter().any(|a| a.bssid == bssid && a.crackable);
+    let t0 = sim::DEMO_NOW_EPOCH_S;
+
+    // Boot 1: two epochs, persisting after each.
+    let mut driver = FakeRadioDriver::new(aps.clone());
+    let mut engine = CaptureEngine::new();
+    let mut bus = EventBus::new();
+    let mut reports = Vec::new();
+    for now in [t0, t0 + 300] {
+        match engine.epoch(
+            &catalog,
+            &arms,
+            &scope,
+            &retry,
+            &cfg,
+            now,
+            &mut driver,
+            &oracle,
+            &mut bus,
+        ) {
+            Ok(r) => reports.push(r),
+            Err(e) => return fail(format!("epoch: {e}")),
+        }
+    }
+    let boot1_events = bus.events().len();
+    let boot1_xp = engine.xp;
+    drop(engine);
+
+    // "Reboot": fresh engine + bus, resumed from the durable root.
+    let mut driver2 = FakeRadioDriver::new(aps.clone());
+    let mut engine2 = match CaptureEngine::load(&root) {
+        Ok(e) => e,
+        Err(e) => return fail(format!("resume: {e}")),
+    };
+    let mut bus2 = EventBus::new();
+    let r3 = match engine2.epoch(
+        &catalog,
+        &arms,
+        &scope,
+        &retry,
+        &cfg,
+        t0 + 2_000,
+        &mut driver2,
+        &oracle,
+        &mut bus2,
+    ) {
+        Ok(r) => r,
+        Err(e) => return fail(format!("post-restart epoch: {e}")),
+    };
+
+    // stdout JSONL surface: both boots' event streams, in order.
+    for event in bus.events().iter().chain(bus2.events().iter()) {
+        let line = serde_json::to_string(event).expect("event serialization");
+        println!("{line}");
+    }
+
+    // --- Self-checks: the host-side §9-M1 exit evidence ---
+    // 1. Headless: zero surfaces attached, both boots.
+    if bus.subscriber_count() != 0 || bus2.subscriber_count() != 0 {
+        return fail("surfaces attached: demo must run headless".into());
+    }
+    // 2. The books: epoch 1 captures 3 + cracks 2 (no false-positive XP
+    //    for the uncrackable lab AP); post-capture epochs re-lever
+    //    nothing — including after the reboot (skip-captured reads the
+    //    reloaded manifest).
+    let (r1, r2) = (&reports[0], &reports[1]);
+    if (r1.verified, r1.cracked, r1.xp_delta, r1.skipped_captured) != (3, 2, 2 * XP_PER_CRACK, 0) {
+        return fail(format!("epoch-1 books wrong: {r1:?}"));
+    }
+    if (r2.verified, r2.cracked, r2.xp_delta, r2.skipped_captured) != (0, 0, 0, 3) {
+        return fail(format!("epoch-2 books wrong: {r2:?}"));
+    }
+    if (r3.verified, r3.cracked, r3.skipped_captured) != (0, 0, 3) || engine2.xp != boot1_xp {
+        return fail(format!(
+            "post-restart books wrong: {r3:?} xp={}",
+            engine2.xp
+        ));
+    }
+    // 3. The disk: manifest + versioned state + blacklist all reload and
+    //    agree; the audit ring is cumulative and ends with boot-2 events.
+    let manifest = match store.load_manifests() {
+        Ok(Some(m)) => m,
+        other => return fail(format!("manifest reload: {other:?}")),
+    };
+    if manifest.len() != 3 || manifest.count_state(ManifestState::Cracked) != 2 {
+        return fail("manifest on disk wrong".into());
+    }
+    if manifest
+        .get("02:aa:bb:00:00:03")
+        .map(|e| e.state != ManifestState::Submitted)
+        .unwrap_or(true)
+    {
+        return fail("lab AP must stay submitted-uncracked (no false XP)".into());
+    }
+    match store.load_state() {
+        Ok(Some(s)) if s.xp == boot1_xp && s.cracked_count == 2 => {}
+        other => return fail(format!("state reload: {other:?}")),
+    }
+    if !store.blacklist_path().exists() {
+        return fail("blacklist not persisted".into());
+    }
+    let boot2_len = bus2.events().len();
+    match store.audit_len() {
+        Err(e) => return fail(format!("audit ring: {e}")),
+        Ok(n) if n < boot1_events + boot2_len => {
+            return fail(format!("audit ring incomplete: {n}"));
+        }
+        Ok(_) if boot2_len == 0 => {}
+        Ok(_) => {
+            let raw = std::fs::read_to_string(store.audit_path()).expect("audit file");
+            let lines: Vec<serde_json::Value> = raw
+                .lines()
+                .filter(|l| !l.is_empty())
+                .map(|l| serde_json::from_str(l).expect("valid audit JSONL"))
+                .collect();
+            let tail = &lines[lines.len() - boot2_len..];
+            for (event, line) in bus2.events().iter().zip(tail) {
+                let expected = serde_json::to_value(event).expect("event serialization");
+                if *line != expected {
+                    return fail(format!("audit tail mismatch: {line} != {expected}"));
+                }
+            }
+        }
+    }
+    eprintln!(
+        "capture loop ok: epochs=3 verified={} cracked={} xp={} restarted=yes headless=yes",
+        r1.verified, r1.cracked, boot1_xp
+    );
+    ExitCode::SUCCESS
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         None | Some("sim") => cmd_sim(),
+        Some("capture") => cmd_capture(),
         Some("engine") => cmd_engine(),
         Some("validate") => cmd_validate(),
         Some("help") | Some("-h") | Some("--help") => {
-            println!("usage: wifikitty [sim|engine|validate|help]");
+            println!("usage: wifikitty [sim|capture|engine|validate|help]");
             ExitCode::SUCCESS
         }
         Some(other) => {

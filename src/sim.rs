@@ -10,16 +10,15 @@
 //! real monitor-mode driver implements the same [`RadioDriver`] contracts
 //! later (§9-M1); contract tests pin both sides of every seam (§7).
 
+use crate::capture_engine::{CaptureConfig, CaptureEngine};
 use crate::catalog::Catalog;
 use crate::dispatch::{
     self, Arms, Decision, DispatchRequest, DispatchState, RetryPolicy, ScopePolicy,
 };
 use crate::event_bus::{EngineEvent, EventBus};
-use crate::manifest::{CaptureQuality, ManifestStore};
-use crate::prescan::{hop_schedule, prescan_gate, Blacklist, ChannelPolicy, GateDecision};
+use crate::manifest::ManifestStore;
 use crate::radio::{
-    accept_capture, select_lever, BssInfo, CaptureEvidence, Lever, RadioDriver, RadioError,
-    RadioPhase,
+    select_lever, BssInfo, CaptureEvidence, Lever, RadioDriver, RadioError, RadioPhase,
 };
 
 /// Fixed clock for deterministic demos and tests.
@@ -57,6 +56,10 @@ pub fn lever_action(lever: &str) -> &'static str {
 pub struct FakeRadioDriver {
     aps: Vec<FakeAp>,
     phase: RadioPhase,
+    /// BSSes whose evidence is always unusable (empty) — the
+    /// collision/weak-signal case real monitors hit; the acceptance seam
+    /// rejects it and the prescan blacklist reacts (§8.3).
+    dead_bssids: Vec<String>,
 }
 
 impl FakeRadioDriver {
@@ -64,6 +67,16 @@ impl FakeRadioDriver {
         Self {
             aps,
             phase: RadioPhase::Monitor,
+            dead_bssids: Vec::new(),
+        }
+    }
+
+    /// Driver variant with scripted dead BSSes (see [`FakeRadioDriver`]).
+    pub fn with_dead_bssids(aps: Vec<FakeAp>, dead_bssids: Vec<String>) -> Self {
+        Self {
+            aps,
+            phase: RadioPhase::Monitor,
+            dead_bssids,
         }
     }
 
@@ -80,6 +93,10 @@ impl FakeRadioDriver {
             pmf: ap.pmf,
             ..CaptureEvidence::default()
         };
+        if self.dead_bssids.iter().any(|d| d == &ap.bssid) {
+            // Unusable material: nothing decoded, nothing solicited back.
+            return ev;
+        }
         match lever {
             Lever::PmkidSolicit => ev.pmkid_count = 1,
             Lever::Passive => ev.partial_frames = 4,
@@ -238,105 +255,42 @@ fn dispatch(
 }
 
 /// Run one scripted hunt epoch end-to-end and return the event log +
-/// resulting manifest. This is the M0 exit demo: catalog validates, the
-/// whole capture → crack → reward loop runs, zero hardware.
+/// resulting manifest. The M0 exit demo, now running on the M1 capture
+/// engine (§9-M1): catalog validates, the whole capture → verify →
+/// manifest → crack-sync → reward loop runs through the injected seams,
+/// zero hardware, one implementation shared with tests and device.
 pub fn run_scripted_hunt(catalog: &Catalog, aps: &[FakeAp]) -> SimOutput {
     let mut bus = EventBus::new();
-    let mut manifest = ManifestStore::new();
-    let mut state = DispatchState::default();
     let arms = demo_arms();
     let scope = ScopePolicy::default();
     let retry = RetryPolicy::default();
     let now = DEMO_NOW_EPOCH_S;
 
-    bus.publish(EngineEvent::Scan { aps: aps.len() });
-
-    // --- L2 capture phase (monitor mode) through the radio-driver seam ---
+    // The demo runs on the M1 capture engine itself: one capture-loop
+    // implementation for demos, tests, and device — scan → pre-scan
+    // gating → lever work → verified acceptance → durable manifest →
+    // crack-sync → reward, all through injected seams (§7/§8.3).
+    let mut engine = CaptureEngine::new();
     let mut driver = FakeRadioDriver::new(aps.to_vec());
-    // The driver is fresh (monitor phase) and the BSS list is fixed, so
-    // the scan cannot fail here.
-    let bsses = driver.scan().expect("monitor-phase scan");
-    // Pre-scan gating (§8.3, pwnagotchi-zero): decaying blacklist + the
-    // channel/hop schedule the real monitor driver walks with per-hop
-    // dwell. The gate — not this loop — owns skip-vs-lever decisions.
-    let mut blacklist = Blacklist::default();
-    let channel_policy = ChannelPolicy::default();
-    for channel in hop_schedule(&bsses, &channel_policy) {
-        for bss in bsses.iter().filter(|b| b.channel == channel) {
-            match prescan_gate(bss, &blacklist, now) {
-                GateDecision::Skip { .. } => {
-                    bus.publish(EngineEvent::SkippedBlacklisted {
-                        bssid: bss.bssid.clone(),
-                    });
-                    continue;
-                }
-                GateDecision::Capture { lever } => {
-                    bus.publish(EngineEvent::LeverSelected {
-                        bssid: bss.bssid.clone(),
-                        lever: lever.name(),
-                    });
-                    let ok = dispatch(
-                        catalog,
-                        &arms,
-                        &scope,
-                        &retry,
-                        &mut state,
-                        lever.action_id(),
-                        serde_json::json!({"bssid": bss.bssid, "channel": bss.channel}),
-                        now,
-                        None,
-                        &mut bus,
-                    );
-                    if !ok {
-                        continue;
-                    }
-                    // Driver output → verified acceptance → manifest:
-                    // unverified evidence is rejected here, strikes the
-                    // blacklist, and never reaches the manifest (§8.3).
-                    let evidence = driver
-                        .apply_lever(lever, &bss.bssid)
-                        .expect("bssid came from this driver's own scan");
-                    match accept_capture(&evidence) {
-                        None => {
-                            blacklist.note_failure(&bss.bssid, now);
-                            bus.publish(EngineEvent::CaptureRejected {
-                                bssid: bss.bssid.clone(),
-                            });
-                        }
-                        Some(quality) => {
-                            blacklist.note_success(&bss.bssid);
-                            bus.publish(EngineEvent::CaptureVerified {
-                                bssid: bss.bssid.clone(),
-                                quality: match quality {
-                                    CaptureQuality::Pmkid => "pmkid",
-                                    CaptureQuality::Eapol => "eapol",
-                                    CaptureQuality::Partial => "partial",
-                                },
-                            });
-                            manifest.record_capture(
-                                &bss.bssid,
-                                &bss.ssid,
-                                bss.channel,
-                                bss.pmf,
-                                quality,
-                                now,
-                            );
-                            bus.publish(EngineEvent::ManifestAppended {
-                                bssid: bss.bssid.clone(),
-                            });
-                            if arms.is_armed("crack_upload")
-                                && manifest.mark_submitted(&bss.bssid, now).is_ok()
-                            {
-                                bus.publish(EngineEvent::Submitted {
-                                    bssid: bss.bssid.clone(),
-                                });
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
+    let cfg = CaptureConfig::default();
+    let oracle = |bssid: &str| aps.iter().any(|a| a.bssid == bssid && a.crackable);
+    let report = engine
+        .epoch(
+            catalog,
+            &arms,
+            &scope,
+            &retry,
+            &cfg,
+            now,
+            &mut driver,
+            &oracle,
+            &mut bus,
+        )
+        .expect("scripted hunt epoch");
+
+    // Dispatch-gate bookkeeping for the demo block below (the engine
+    // keeps its own per-run dispatch state internally).
+    let mut state = DispatchState::default();
 
     // --- Parent/child gating + arm demo on the first captured host ---
     if let Some(first) = aps.first() {
@@ -405,42 +359,10 @@ pub fn run_scripted_hunt(catalog: &Catalog, aps: &[FakeAp]) -> SimOutput {
         let _ = first; // (host identity is synthetic in M0)
     }
 
-    // --- Crack-sync phase: fake cracker answers, reward flows ---
-    let mut total_xp = 0;
-    // Snapshot targets first: `mark_cracked` needs `&mut manifest` while the
-    // loop below reads from it.
-    let snapshot: Vec<(String, String, bool)> = manifest
-        .iter()
-        .map(|e| {
-            let ap = aps
-                .iter()
-                .find(|a| a.bssid == e.bssid)
-                .expect("manifest entry came from aps");
-            (e.bssid.clone(), e.ssid.clone(), ap.crackable)
-        })
-        .collect();
-    for (bssid, ssid, cracked) in snapshot {
-        bus.publish(EngineEvent::CrackSync {
-            bssid: bssid.clone(),
-            cracked,
-        });
-        if cracked && manifest.mark_cracked(&bssid, now).is_ok() {
-            bus.publish(EngineEvent::Reward {
-                bssid: bssid.clone(),
-                delta: XP_PER_CRACK,
-            });
-            total_xp += XP_PER_CRACK;
-            bus.publish(EngineEvent::PetXp {
-                amount: XP_PER_CRACK,
-                reason: format!("handshake cracked: {ssid}"),
-            });
-        }
-    }
-
     SimOutput {
         events: bus.events().to_vec(),
-        manifest,
-        total_xp,
+        manifest: engine.manifest.clone(),
+        total_xp: report.xp_delta,
     }
 }
 
@@ -816,7 +738,9 @@ pub fn run_parity_demo(catalog: &Catalog) -> Result<ParityOutput, String> {
 mod tests {
     use super::*;
     use crate::catalog::Catalog;
-    use crate::manifest::ManifestState;
+    use crate::manifest::{CaptureQuality, ManifestState};
+    use crate::prescan::{prescan_gate, Blacklist, GateDecision};
+    use crate::radio::accept_capture;
 
     #[test]
     fn lever_selection_is_pmf_aware() {

@@ -3,12 +3,14 @@
 //! Pure, host-testable modules only: the generated action catalog
 //! (ADR-0007), the single validated dispatch path (ADR-0002), the core
 //! event bus + versioned state store spine (PROJECT_PLAN §8.1/§8.8), the
-//! radio-driver seam with verified capture acceptance (ADR-0003/0006),
-//! per-target cracked-result manifests (ADR-0004), the reward/pet event
-//! consumer (ADR-0004/0005), and a hardware-free simulation harness
+//! headless capture engine with the radio-driver seam and verified
+//! capture acceptance (ADR-0003/0006, §8.3), pre-scan gating, per-target
+//! cracked-result manifests (ADR-0004), the reward/pet event consumer
+//! (ADR-0004/0005), and a hardware-free simulation harness
 //! (PROJECT_PLAN.md §7). No hardware I/O, no display, no network:
 //! everything here runs under `cargo test` on a laptop.
 
+pub mod capture_engine;
 pub mod catalog;
 pub mod dispatch;
 pub mod engine;

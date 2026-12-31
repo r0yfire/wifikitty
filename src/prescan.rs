@@ -26,7 +26,7 @@ pub const DEFAULT_DECAY_PERIOD_S: u64 = 900;
 pub const DEFAULT_DWELL_MS: u32 = 300;
 pub const DEFAULT_MAX_CHANNELS: usize = 14;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct BlacklistPolicy {
     /// Weight added per failed capture attempt.
     pub strike_weight: i32,
@@ -84,11 +84,15 @@ pub fn hop_schedule(bsses: &[BssInfo], policy: &ChannelPolicy) -> Vec<u16> {
 }
 
 /// Decaying blacklist (§8.3): integer strikes, linear decay — deterministic
-/// and host-testable by construction.
-#[derive(Debug, Clone, Default)]
+/// and host-testable by construction. Serializable: strikes persist across
+/// restarts (§8.8 durability; pwnagotchi-zero persistent-blacklist precedent)
+/// so a reboot never forgets a hot target mid-decay.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct Blacklist {
+    #[serde(default)]
     policy: BlacklistPolicy,
     /// bssid -> (weight, last failure epoch s).
+    #[serde(default)]
     strikes: HashMap<String, (i32, u64)>,
 }
 

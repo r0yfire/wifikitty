@@ -135,6 +135,38 @@ impl StateStore {
         ManifestStore::load_from_path(&self.manifests_path())
     }
 
+    /// §8.8 `state/blacklist.json`: the decaying pre-scan blacklist
+    /// (§8.3) persists across restarts — a reboot never forgets a hot
+    /// target mid-decay (pwnagotchi-zero persistent-blacklist precedent).
+    pub fn blacklist_path(&self) -> PathBuf {
+        self.root.join("state").join("blacklist.json")
+    }
+
+    /// Persist the blacklist under the §8.8 root.
+    pub fn save_blacklist(&self, blacklist: &crate::prescan::Blacklist) -> Result<(), String> {
+        let path = self.blacklist_path();
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("state dir: {e}"))?;
+        }
+        let json = serde_json::to_string_pretty(blacklist)
+            .map_err(|e| format!("blacklist serialize: {e}"))?;
+        std::fs::write(&path, json + "\n").map_err(|e| format!("blacklist write: {e}"))
+    }
+
+    /// Load the blacklist. `Ok(None)` = first boot (no file → empty
+    /// blacklist); `Err` = corrupt JSON — fail closed rather than run
+    /// with guessed strike history.
+    pub fn load_blacklist(&self) -> Result<Option<crate::prescan::Blacklist>, String> {
+        let path = self.blacklist_path();
+        if !path.exists() {
+            return Ok(None);
+        }
+        let raw = std::fs::read_to_string(&path).map_err(|e| format!("blacklist read: {e}"))?;
+        serde_json::from_str(&raw)
+            .map_err(|e| format!("blacklist parse: {e}"))
+            .map(Some)
+    }
+
     /// Persist the versioned engine state (§8.8 `state/`).
     pub fn save_state(&self, state: &EngineState) -> Result<(), String> {
         let path = self.state_path();

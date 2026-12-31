@@ -27,6 +27,12 @@ pub enum EngineEvent {
     SkippedBlacklisted {
         bssid: String,
     },
+    /// Skip-captured targeting policy (§8.5): the BSS already has verified
+    /// material in flight (submitted) or cracked — levers are never spent
+    /// on it again, across epochs and across restarts.
+    SkippedAlreadyCaptured {
+        bssid: String,
+    },
     LeverSelected {
         bssid: String,
         lever: &'static str,
@@ -87,6 +93,7 @@ impl EngineEvent {
         match self {
             EngineEvent::Scan { .. } => "scan",
             EngineEvent::SkippedBlacklisted { .. } => "skipped_blacklisted",
+            EngineEvent::SkippedAlreadyCaptured { .. } => "skipped_already_captured",
             EngineEvent::LeverSelected { .. } => "lever_selected",
             EngineEvent::DispatchDenied { .. } => "dispatch_denied",
             EngineEvent::CaptureVerified { .. } => "capture_verified",
@@ -144,6 +151,13 @@ impl EventBus {
     /// registration, in order.
     pub fn subscribe(&mut self, sink: impl FnMut(&EngineEvent) + Send + 'static) {
         self.sinks.push(Box::new(sink));
+    }
+
+    /// Number of attached observers. The §9-M1 headless exit criterion is
+    /// proven by running the full engine with this at `0`: surfaces are
+    /// strictly optional consumers (§8.1).
+    pub fn subscriber_count(&self) -> usize {
+        self.sinks.len()
     }
 
     /// Publish one event: append to the log, then notify observers. The
@@ -286,6 +300,7 @@ mod tests {
         let samples = vec![
             EngineEvent::Scan { aps: 0 },
             EngineEvent::SkippedBlacklisted { bssid: "b".into() },
+            EngineEvent::SkippedAlreadyCaptured { bssid: "b".into() },
             EngineEvent::LeverSelected {
                 bssid: "b".into(),
                 lever: "passive",
@@ -327,7 +342,7 @@ mod tests {
                 bytes: 0,
             },
         ];
-        assert_eq!(samples.len(), 15, "every EngineEvent variant is covered");
+        assert_eq!(samples.len(), 16, "every EngineEvent variant is covered");
         for ev in &samples {
             let parsed: serde_json::Value =
                 serde_json::from_str(&ev.to_jsonl()).expect("valid JSONL");
