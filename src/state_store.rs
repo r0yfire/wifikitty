@@ -28,6 +28,11 @@ pub const ENGINE_STATE_VERSION: u32 = 1;
 /// they don't know (§8.8 "versioned").
 pub const DISPATCH_STATE_VERSION: u32 = 1;
 
+/// Schema version of `state/provision.json` (the §8.6 provisioning
+/// book). Bump on incompatible changes; loaders reject anything they
+/// don't know (§8.8 "versioned").
+pub const PROVISION_STATE_VERSION: u32 = 1;
+
 /// Default audit ring capacity (lines kept; oldest evicted).
 pub const DEFAULT_AUDIT_CAP: usize = 10_000;
 
@@ -323,6 +328,68 @@ impl StateStore {
             .map(Some)
     }
 
+    /// §8.8 `state/provision.json`: the §8.6 provisioning book (saved
+    /// wifi networks + credentials, crack-backend key, webhook URL,
+    /// arm toggles, policy overrides). SENSITIVE — the §8.6/§11-item-7
+    /// hygiene policy applies: owner-only (0600/0700) via
+    /// [`make_private`] at every write.
+    pub fn provision_path(&self) -> PathBuf {
+        self.root.join("state").join("provision.json")
+    }
+
+    /// Persist the provisioning book under the §8.8 root (versioned
+    /// wrapper `{"version": N, "config": {...}}` + owner-only: secrets
+    /// at rest, m5 secrets-audit policy). Validation runs first — an
+    /// invalid config never lands on disk.
+    pub fn save_provision(&self, config: &crate::provision::ProvisionConfig) -> Result<(), String> {
+        config.validate()?;
+        let path = self.provision_path();
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("state dir: {e}"))?;
+        }
+        let doc = serde_json::json!({
+            "version": PROVISION_STATE_VERSION,
+            "config": config,
+        });
+        let json =
+            serde_json::to_string_pretty(&doc).map_err(|e| format!("provision serialize: {e}"))?;
+        std::fs::write(&path, json + "\n").map_err(|e| format!("provision write: {e}"))?;
+        make_private(&path).map_err(|e| format!("provision permissions: {e}"))?;
+        Ok(())
+    }
+
+    /// Load the provisioning book. `Ok(None)` = first boot (no file →
+    /// the §8.6 portal path); `Err` = corrupt JSON, unknown schema
+    /// version, or a config failing §8.6 validation — fail closed,
+    /// never guess (a hand-edited book is rejected loudly).
+    pub fn load_provision(&self) -> Result<Option<crate::provision::ProvisionConfig>, String> {
+        let path = self.provision_path();
+        if !path.exists() {
+            return Ok(None);
+        }
+        let raw = std::fs::read_to_string(&path).map_err(|e| format!("provision read: {e}"))?;
+        let doc: serde_json::Value =
+            serde_json::from_str(&raw).map_err(|e| format!("provision parse: {e}"))?;
+        let version = doc
+            .get("version")
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| "provision missing version".to_string())?;
+        if version != u64::from(PROVISION_STATE_VERSION) {
+            return Err(format!(
+                "unsupported provision version {version} (expected {PROVISION_STATE_VERSION})"
+            ));
+        }
+        let inner = doc
+            .get("config")
+            .ok_or_else(|| "provision missing config".to_string())?;
+        let config: crate::provision::ProvisionConfig =
+            serde_json::from_value(inner.clone()).map_err(|e| format!("provision parse: {e}"))?;
+        config
+            .validate()
+            .map_err(|e| format!("provision invalid: {e}"))?;
+        Ok(Some(config))
+    }
+
     /// §8.8 `bandit/`: L1 learning state (per-target Thompson proxy +
     /// per-strategy UCB + producing-strategy provenance).
     pub fn bandit_path(&self) -> PathBuf {
@@ -592,6 +659,103 @@ mod tests {
         .expect("write");
         let err = store.load_dispatch_state().expect_err("unknown version");
         assert!(err.contains("unsupported dispatch state version"), "{err}");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// §8.6/§8.8 provisioning-book durability + hygiene (m5-portal-ui):
+    /// the versioned `state/provision.json` round-trips the full §8.6
+    /// portal output (credentials, backend key, webhook, arms, preset,
+    /// policy overrides), first boot is the portal path (`Ok(None)`),
+    /// and corrupt / unknown-version / invalid configs fail closed —
+    /// plus the §11-item-7 policy: the sensitive book is owner-only on
+    /// disk (file 0600, dir 0700).
+    #[test]
+    fn provision_book_roundtrip_and_fail_closed() {
+        let root = temp_root("provision-book");
+        let store = StateStore::new(&root);
+        assert_eq!(
+            store.provision_path(),
+            root.join("state").join("provision.json")
+        );
+        // First boot: no book → the §8.6 portal path, no crash.
+        assert_eq!(store.load_provision().expect("first boot"), None);
+
+        let config = crate::provision::ProvisionConfig {
+            wifi: vec![
+                crate::provision::SavedNetwork {
+                    ssid: "mesh-home".into(),
+                    credential: "pw-mesh-home".into(),
+                    open: false,
+                },
+                crate::provision::SavedNetwork {
+                    ssid: "cafe-guest".into(),
+                    credential: String::new(),
+                    open: true,
+                },
+            ],
+            crack_backend_key: Some("wpa-sec-key".into()),
+            webhook_url: Some("https://example.invalid/hook".into()),
+            preset: Some(crate::provision::Preset::HomeLab),
+            arms: crate::provision::Preset::HomeLab.arms(),
+            reward_weights: None,
+            pet_policy: None,
+            comment_policy: None,
+        };
+        store.save_provision(&config).expect("save");
+        assert_eq!(
+            store.load_provision().expect("load").as_ref(),
+            Some(&config),
+            "the full §8.6 portal output round-trips"
+        );
+        // §11 item 7: the credential-bearing book is owner-only.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let file_mode = std::fs::metadata(store.provision_path())
+                .expect("meta")
+                .mode()
+                & 0o777;
+            let dir_mode = std::fs::metadata(root.join("state")).expect("meta").mode() & 0o777;
+            assert_eq!(file_mode, 0o600, "provision book must be owner-only");
+            assert_eq!(dir_mode, 0o700, "state dir must be owner-only");
+        }
+        // Corrupt JSON fails closed.
+        std::fs::write(store.provision_path(), "{not json").expect("corrupt");
+        assert!(store.load_provision().is_err());
+        // Unknown schema version fails closed (§8.8 "versioned").
+        let future = serde_json::json!({
+            "version": PROVISION_STATE_VERSION + 99,
+            "config": config,
+        });
+        std::fs::write(
+            store.provision_path(),
+            serde_json::to_string_pretty(&future).expect("future doc"),
+        )
+        .expect("write");
+        let err = store.load_provision().expect_err("unknown version");
+        assert!(err.contains("unsupported provision version"), "{err}");
+        // A valid-version doc with an invalid config fails closed too
+        // (hand-edited books are rejected loudly, never guessed): a
+        // closed network with no credential is malformed (§8.6).
+        let invalid = crate::provision::ProvisionConfig {
+            wifi: vec![crate::provision::SavedNetwork {
+                ssid: "closed".into(),
+                credential: String::new(),
+                open: false,
+            }],
+            ..Default::default()
+        };
+        let doc = serde_json::json!({
+            "version": PROVISION_STATE_VERSION,
+            "config": invalid,
+        });
+        std::fs::write(
+            store.provision_path(),
+            serde_json::to_string_pretty(&doc).expect("invalid doc"),
+        )
+        .expect("write");
+        let err = store.load_provision().expect_err("invalid config");
+        assert!(err.contains("provision invalid"), "{err}");
         std::fs::remove_dir_all(&root).ok();
     }
 

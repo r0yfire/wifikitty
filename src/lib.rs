@@ -29,6 +29,7 @@ pub mod loot;
 pub mod manifest;
 pub mod pet;
 pub mod prescan;
+pub mod provision;
 pub mod radio;
 pub mod rewards;
 pub mod sim;
