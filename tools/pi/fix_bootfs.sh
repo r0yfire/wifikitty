@@ -1,7 +1,12 @@
 #!/bin/zsh
 # Fix bootfs after flash: replace the image's stock cloud-init user-data
 # with the wifikitty provisioning (tools/pi/userdata.yaml), force dwc2
-# peripheral (gadget) mode. Idempotent. Re-ejects when done.
+# peripheral (gadget) mode, load the g_ether gadget function at boot,
+# and enable sshd. SELF-CONTAINED: this single script guarantees the
+# gadget can enumerate — the dwc2 overlay alone loads the controller but
+# NOT the USB gadget function driver (a missing modules-load=dwc2,g_ether
+# in cmdline.txt is exactly why the gadget failed to enumerate on
+# 2026-12-31). Idempotent. Re-ejects when done.
 # Env: WFK_PI_BOOTFS (default /Volumes/bootfs), WFK_PI_DISK (default /dev/disk2).
 set -u
 SCRIPT_DIR=${0:A:h}
@@ -22,6 +27,17 @@ if ! grep -qE "^dtoverlay=dwc2,dr_mode=peripheral" "$B/config.txt"; then
   printf '\n# wifikitty: USB gadget (RNDIS) device mode for Zero W\ndtoverlay=dwc2,dr_mode=peripheral\n' >> "$B/config.txt"
   echo "config.txt: appended dr_mode=peripheral"
 fi
+# 2b) load the gadget FUNCTION driver at boot — the overlay alone does not
+# (this was the 2026-12-31 enumeration failure); cmdline.txt stays one line.
+LINE=$(cat "$B/cmdline.txt")
+case "$LINE" in
+  *modules-load=dwc2,g_ether*) echo "cmdline.txt: modules-load already present" ;;
+  *) printf '%s modules-load=dwc2,g_ether\n' "$LINE" > "$B/cmdline.txt"
+     echo "cmdline.txt: appended modules-load=dwc2,g_ether" ;;
+esac
+[ "$(wc -l < "$B/cmdline.txt")" -le 1 ] && echo "cmdline.txt: single-line OK" || { echo "ERROR: cmdline.txt multiline"; exit 1; }
+# 2c) enable sshd on first boot (belt-and-braces with the cloud-init runcmd)
+[ -f "$B/ssh" ] && echo "ssh: present" || { : > "$B/ssh"; echo "ssh: created"; }
 # 3) verify everything
 echo "== after: dwc2 lines"; grep -n "dwc2" "$B/config.txt"
 echo "== after: cmdline"; cat "$B/cmdline.txt"
