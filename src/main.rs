@@ -17,9 +17,10 @@ use wifikitty::capture_engine::{CaptureConfig, CaptureEngine};
 use wifikitty::catalog::Catalog;
 use wifikitty::crack_sync::{ClosureBackend, CrackSyncPipeline, ManualBackend};
 use wifikitty::dispatch::{RetryPolicy, ScopePolicy};
-use wifikitty::engine::{demo_oracle, EngineConfig, Orchestrator, DEFAULT_SCAN_INTERVAL_S};
+use wifikitty::engine::{EngineConfig, EngineIo, Orchestrator, DEFAULT_SCAN_INTERVAL_S};
 use wifikitty::event_bus::{EngineEvent, EventBus};
 use wifikitty::join::{JoinLedger, JoinSupervisor};
+use wifikitty::loot::{LootStore, PowerState, ReportDoc};
 use wifikitty::manifest::ManifestState;
 use wifikitty::rewards::{RewardLedger, XP_PER_CRACK};
 use wifikitty::sim::{self, FakeRadioDriver};
@@ -110,6 +111,12 @@ fn cmd_engine() -> ExitCode {
     let mut orch = Orchestrator::new();
     // §8.8 layout under one data root: loot/ + state/ + logs/.
     let root = std::path::PathBuf::from("target/engine-demo");
+    // Demo sandbox: the taxonomy artifacts (loot/ + potfile/) reset for a
+    // deterministic run — the engine itself treats them as append-only
+    // books (§8.8). The state/+logs/ durability demo (the cumulative
+    // audit ring) persists across runs, as the self-check below proves.
+    let _ = std::fs::remove_dir_all(root.join("loot"));
+    let _ = std::fs::remove_dir_all(root.join("potfile"));
     let cfg = EngineConfig {
         loot_dir: Some(root.join("loot")),
         state_dir: Some(root.clone()),
@@ -122,6 +129,21 @@ fn cmd_engine() -> ExitCode {
     let arms = sim::parity_arms();
     let retry = RetryPolicy::default();
     let hosts = sim::demo_hosts();
+    // Real-I/O seam bundle (m3 wiring): the loop runs on injected
+    // handles — the sim fakes stand in for the device's ARP/service/file
+    // bindings; the contracts (watchdog budgets, fail-closed errors, cap
+    // enforcement, taxonomy layout) are identical (§7 seam discipline).
+    let connector: Arc<Mutex<dyn wifikitty::attack::ServiceConnector>> =
+        Arc::new(Mutex::new(sim::DemoConnector));
+    let exfil_source = sim::DemoExfilSource;
+    let loot_store = LootStore::new(root.clone());
+    let io = EngineIo {
+        hosts: &hosts,
+        connector: &connector,
+        exfil_source: &exfil_source,
+        store: &loot_store,
+        power: PowerState::OnAc,
+    };
     // The spine: typed events out; the reward/pet ledger rides along as a
     // pure observer (§8.1) and is self-checked against the engine's books.
     let mut bus = EventBus::new();
@@ -152,17 +174,7 @@ fn cmd_engine() -> ExitCode {
     // Epoch 0 runs while the link is still down: the join gate blocks it
     // (auditable, never silent), then the supervisor joins and the fold
     // unblocks the loop.
-    if let Err(e) = orch.step(
-        &catalog,
-        &arms,
-        &scope,
-        &retry,
-        &cfg,
-        t0,
-        &hosts,
-        &demo_oracle,
-        &mut bus,
-    ) {
+    if let Err(e) = orch.step(&catalog, &arms, &scope, &retry, &cfg, t0, &io, &mut bus) {
         eprintln!("engine failed: {e}");
         return ExitCode::FAILURE;
     }
@@ -178,17 +190,7 @@ fn cmd_engine() -> ExitCode {
     // Three joined epochs: full sweep, idle tick (intervals not due →
     // cooldown / skip-cracked behavior), then a due rescan.
     for now in [t0 + 1, t0 + 2, t0 + DEFAULT_SCAN_INTERVAL_S] {
-        if let Err(e) = orch.step(
-            &catalog,
-            &arms,
-            &scope,
-            &retry,
-            &cfg,
-            now,
-            &hosts,
-            &demo_oracle,
-            &mut bus,
-        ) {
+        if let Err(e) = orch.step(&catalog, &arms, &scope, &retry, &cfg, now, &io, &mut bus) {
             eprintln!("engine failed: {e}");
             return ExitCode::FAILURE;
         }
@@ -269,6 +271,49 @@ fn cmd_engine() -> ExitCode {
                 }
             }
         }
+    }
+    // §8.8 taxonomy self-check: the store's artifacts agree with the
+    // engine's books exactly (potfile lines = cracks, stolen manifest =
+    // loot records), and the run report (§9-M3 artifact) round-trips
+    // typed from the books.
+    let count_lines = |p: std::path::PathBuf| -> usize {
+        std::fs::read_to_string(p)
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| !l.is_empty())
+            .count()
+    };
+    let pot_lines = count_lines(root.join("potfile/crackedpwd.jsonl"));
+    let stolen_lines = count_lines(root.join("loot/data_stolen/stolen.jsonl"));
+    if pot_lines != orch.cracked.len() || stolen_lines != orch.loot.len() {
+        eprintln!(
+            "engine failed: taxonomy out of sync (potfile {} vs cracks {}, stolen {} vs loot {})",
+            pot_lines,
+            orch.cracked.len(),
+            stolen_lines,
+            orch.loot.len()
+        );
+        return ExitCode::FAILURE;
+    }
+    let doc = ReportDoc {
+        generated_epoch_s: t0 + DEFAULT_SCAN_INTERVAL_S,
+        hosts_discovered: hosts.len(),
+        cracked: orch.cracked.clone(),
+        loot: orch.loot.clone(),
+        findings: orch.findings.clone(),
+        xp: orch.xp,
+    };
+    if let Err(e) = loot_store.write_report(&doc) {
+        eprintln!("engine failed: report: {e}");
+        return ExitCode::FAILURE;
+    }
+    let latest: ReportDoc = serde_json::from_str(
+        &std::fs::read_to_string(root.join("loot/reports/latest.json")).expect("latest report"),
+    )
+    .expect("typed report");
+    if latest != doc {
+        eprintln!("engine failed: report does not round-trip");
+        return ExitCode::FAILURE;
     }
     eprintln!(
         "engine ok: cracked={} loot={} findings={} xp={}",

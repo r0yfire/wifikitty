@@ -21,6 +21,7 @@ pub mod engine;
 pub mod event_bus;
 pub mod genes;
 pub mod join;
+pub mod loot;
 pub mod manifest;
 pub mod prescan;
 pub mod radio;

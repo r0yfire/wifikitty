@@ -128,6 +128,13 @@ pub enum EngineEvent {
     JoinGateBlocked {
         reason: String,
     },
+    /// The battery gate paused the armed attack sweep (§9-M3 exit:
+    /// "retry-delay respecting battery"): critical battery pauses
+    /// attacks entirely — discovery/identify still run, the pause is
+    /// auditable, never silent.
+    AttackSweepPaused {
+        reason: String,
+    },
     // --- post-join network attack pipeline (docs/bjorn-parity.md) ---
     /// New-host detection (§8.4, Ragnar pattern): the known-IP set saw
     /// an IP for the first time — event-driven re-attack trigger.
@@ -178,6 +185,7 @@ impl EngineEvent {
             EngineEvent::PortalActivated { .. } => "portal_activated",
             EngineEvent::Reprovisioned { .. } => "reprovisioned",
             EngineEvent::JoinGateBlocked { .. } => "join_gate_blocked",
+            EngineEvent::AttackSweepPaused { .. } => "attack_sweep_paused",
             EngineEvent::NewHostDetected { .. } => "new_host_detected",
             EngineEvent::HostsDiscovered { .. } => "hosts_discovered",
             EngineEvent::VulnFindings { .. } => "vuln_findings",
@@ -418,6 +426,7 @@ mod tests {
             EngineEvent::PortalActivated { reason: "r".into() },
             EngineEvent::Reprovisioned { ssid: "b".into() },
             EngineEvent::JoinGateBlocked { reason: "r".into() },
+            EngineEvent::AttackSweepPaused { reason: "r".into() },
             EngineEvent::NewHostDetected {
                 ip: "10.0.0.52".into(),
             },
@@ -435,7 +444,7 @@ mod tests {
                 bytes: 0,
             },
         ];
-        assert_eq!(samples.len(), 27, "every EngineEvent variant is covered");
+        assert_eq!(samples.len(), 28, "every EngineEvent variant is covered");
         for ev in &samples {
             let parsed: serde_json::Value =
                 serde_json::from_str(&ev.to_jsonl()).expect("valid JSONL");

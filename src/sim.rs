@@ -10,6 +10,7 @@
 //! real monitor-mode driver implements the same [`RadioDriver`] contracts
 //! later (§9-M1); contract tests pin both sides of every seam (§7).
 
+use crate::attack::{AttackError, AttackOutcome, ServiceConnector};
 use crate::capture_engine::{CaptureConfig, CaptureEngine};
 use crate::catalog::Catalog;
 use crate::crack_sync::ClosureBackend;
@@ -17,6 +18,7 @@ use crate::dispatch::{
     self, Arms, Decision, DispatchRequest, DispatchState, RetryPolicy, ScopePolicy,
 };
 use crate::event_bus::{EngineEvent, EventBus};
+use crate::loot::{ExfilSource, LootError};
 use crate::manifest::ManifestStore;
 use crate::radio::{
     select_lever, BssInfo, CaptureEvidence, Lever, RadioDriver, RadioError, RadioPhase,
@@ -408,6 +410,48 @@ pub fn demo_hosts() -> Vec<FakeHost> {
             vulns: 0,
         },
     ]
+}
+
+/// Demo service connector (the m3 attack-seam fake): cracks exactly what
+/// [`crate::engine::demo_oracle`] says — the labbox yields SSH, the NAS
+/// yields FTP+SMB. The device binds real SSH/FTP/HTTP/SMB probes behind
+/// the same [`ServiceConnector`] trait; the contracts (watchdog budget =
+/// catalog `timeout_s`, fail-closed errors, gated input shape) are
+/// identical, which is the point of the seam.
+#[derive(Debug, Default)]
+pub struct DemoConnector;
+
+impl ServiceConnector for DemoConnector {
+    fn bruteforce(
+        &mut self,
+        host: &str,
+        service: &str,
+        _port: u16,
+        _wordlist: &str,
+    ) -> Result<AttackOutcome, AttackError> {
+        let cracked = crate::engine::demo_oracle(host, service);
+        Ok(AttackOutcome {
+            cracked,
+            credential: cracked.then(|| ("pi".to_string(), "wifikitty-demo".to_string())),
+            attempts: 8,
+        })
+    }
+}
+
+/// Demo exfil source: deterministic blobs derived from the requested
+/// path (≤64 bytes, capped at `max_bytes`), standing in for the device's
+/// real per-service file fetches behind the same [`ExfilSource`] trait.
+/// The 64-byte size preserves the pre-wiring engine demo's loot count.
+#[derive(Debug, Default)]
+pub struct DemoExfilSource;
+
+impl ExfilSource for DemoExfilSource {
+    fn read(&self, _host: &str, path: &str, max_bytes: u64) -> Result<Vec<u8>, LootError> {
+        let mut blob: Vec<u8> = path.as_bytes().iter().take(64).copied().collect();
+        blob.resize(64, 0);
+        blob.truncate(max_bytes as usize);
+        Ok(blob)
+    }
 }
 
 /// The demo STA network the join-driver seams join (§8.4/§8.6).

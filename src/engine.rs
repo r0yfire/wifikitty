@@ -15,13 +15,18 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
+use crate::attack::{run_bruteforce, ServiceConnector};
 use crate::catalog::Catalog;
 use crate::dispatch::{
     self, Arms, Decision, DispatchRequest, DispatchState, RetryPolicy, ScopePolicy,
 };
 use crate::event_bus::{EngineEvent, EventBus};
 use crate::join::JoinState;
+use crate::loot::{
+    execute_exfil, BatteryPolicy, CrackedRecord, ExfilSource, LootStore, PowerState,
+};
 use crate::rewards::XP_PER_SERVICE_CRACK;
 use crate::sim::FakeHost;
 use crate::state_store::{store_at, EngineState, ENGINE_STATE_VERSION};
@@ -49,6 +54,11 @@ pub struct EngineConfig {
     /// redacted audit ring (`logs/audit.jsonl`) every epoch. `None` =
     /// memory only.
     pub state_dir: Option<PathBuf>,
+    /// Battery-aware retry policy (§9-M3 exit: "retry-delay respecting
+    /// battery"): scales the dispatch retry cooldowns against the
+    /// injected power state — AC/unknown never punished, low battery
+    /// stretches delays, critical pauses the armed sweep.
+    pub battery: BatteryPolicy,
 }
 
 impl Default for EngineConfig {
@@ -61,8 +71,40 @@ impl Default for EngineConfig {
             daily_budget: 1_000,
             loot_dir: None,
             state_dir: None,
+            battery: BatteryPolicy::default(),
         }
     }
+}
+
+/// Exfil size cap the engine enforces per file (1 MiB; the catalog's
+/// `max_bytes` bound is 10 MiB — the engine runs tighter by default).
+pub const EXFIL_MAX_BYTES: u64 = 1_048_576;
+
+/// The real-I/O seam bundle the post-join loop runs on (m3 wiring). The
+/// loop itself stays pure scheduling + gating: every side effect — the
+/// network view, credential cracks, file exfil, taxonomy writes, the
+/// power state — arrives through these injected handles. Host tests and
+/// demos run the sim fakes; the device binds real ARP discovery output
+/// ([`crate::discovery`]), service connectors ([`crate::attack`]) and
+/// file fetches ([`crate::loot::ExfilSource`]) behind the same shapes.
+pub struct EngineIo<'a> {
+    /// The current network view — device: [`crate::discovery::Discovery`]
+    /// sweep output bridged via `DiscoveredHost::to_engine_host`; tests
+    /// and demos: the sim's scripted hosts.
+    pub hosts: &'a [FakeHost],
+    /// The service connector that runs gated brute-force attempts,
+    /// watchdog-wrapped under the catalog's own `timeout_s` budget
+    /// ([`crate::attack::run_bruteforce`]).
+    pub connector: &'a Arc<Mutex<dyn ServiceConnector>>,
+    /// The injected remote-file source for armed exfil (§8.8 loot
+    /// taxonomy: stolen blobs land under `loot/data_stolen/`).
+    pub exfil_source: &'a dyn ExfilSource,
+    /// The §8.8 loot/taxonomy store: potfile (cracked credentials —
+    /// engine books only, never bus events) + stolen manifests.
+    pub store: &'a LootStore,
+    /// The injected power state gating attacks (battery-aware retry,
+    /// §9-M3 exit).
+    pub power: PowerState,
 }
 
 /// Brute-forceable services in the catalog: (action id, service, port).
@@ -118,9 +160,11 @@ impl Orchestrator {
         Self::default()
     }
 
-    /// Run one orchestrator epoch at `now`. `hosts` is the current network
-    /// view (what discovery/ARP would report); `oracle` decides whether a
-    /// credential attempt succeeds. Publishes typed events on `bus`;
+    /// Run one orchestrator epoch at `now`. All side effects arrive
+    /// through the injected [`EngineIo`] seam bundle: the network view
+    /// (discovery/ARP output), the service connector (watchdog-wrapped
+    /// credential attempts), the exfil source + §8.8 taxonomy store, and
+    /// the power state gating attacks. Publishes typed events on `bus`;
     /// persists loot / findings JSONL when [`EngineConfig::loot_dir`] is
     /// set and the versioned state + audit ring when
     /// [`EngineConfig::state_dir`] is set.
@@ -132,10 +176,16 @@ impl Orchestrator {
         retry: &RetryPolicy,
         cfg: &EngineConfig,
         now: u64,
-        hosts: &[FakeHost],
-        oracle: &dyn Fn(&str, &str) -> bool,
+        io: &EngineIo,
         bus: &mut EventBus,
     ) -> Result<(), String> {
+        // Battery-aware retry (§9-M3 exit): the injected power state
+        // scales every dispatch cooldown this epoch — low battery
+        // stretches them, critical pauses the armed sweep (step 4);
+        // AC/unknown pass the base policy through untouched.
+        let retry = cfg.battery.effective_retry(retry, &io.power);
+        let hosts = io.hosts;
+
         // 0. WiFi-join gate (parity row 1, Bjorn `is_wifi_connected()`):
         //    nothing downstream may run without a STA link. The gate
         //    state is folded from the join-driver's events (§8.4/§8.6);
@@ -157,7 +207,7 @@ impl Orchestrator {
                 catalog,
                 arms,
                 scope,
-                retry,
+                &retry,
                 cfg,
                 now,
                 None,
@@ -181,7 +231,7 @@ impl Orchestrator {
                 catalog,
                 arms,
                 scope,
-                retry,
+                &retry,
                 cfg,
                 now,
                 Some(&h.open_ports),
@@ -209,7 +259,7 @@ impl Orchestrator {
                     catalog,
                     arms,
                     scope,
-                    retry,
+                    &retry,
                     cfg,
                     now,
                     Some(&h.open_ports),
@@ -227,7 +277,20 @@ impl Orchestrator {
             }
         }
 
-        // 4. Armed brute-force sweep + exfil children on crack.
+        // 4. Armed brute-force sweep + exfil children on crack — gated on
+        //    the battery policy (§9-M3 exit: "retry-delay respecting
+        //    battery"). Critical battery pauses attacks entirely while
+        //    discovery/identify/vuln still run; the pause is auditable,
+        //    never silent (join-gate precedent).
+        if !cfg.battery.attacks_allowed(&io.power) {
+            bus.publish(EngineEvent::AttackSweepPaused {
+                reason: match io.power {
+                    PowerState::Battery { pct } => format!("battery critical ({pct}%)"),
+                    _ => "battery policy paused attacks".to_string(),
+                },
+            });
+            return self.persist(cfg, bus, now, arms);
+        }
         for &(action, service, port) in SERVICES {
             for h in hosts {
                 if !self.identified.contains(&h.ip) {
@@ -240,62 +303,117 @@ impl Orchestrator {
                 {
                     continue;
                 }
+                // The gated request shape is exactly what the runner
+                // spends: one param map — gate check + watchdog-wrapped
+                // attempt — so gate and execution cannot drift.
+                let mut params: HashMap<String, serde_json::Value> = HashMap::new();
+                params.insert("host".into(), serde_json::Value::String(h.ip.clone()));
+                params.insert("port".into(), serde_json::Value::from(port as u64));
+                params.insert("wordlist".into(), serde_json::Value::String("small".into()));
                 let allowed = self.gate(
                     catalog,
                     arms,
                     scope,
-                    retry,
+                    &retry,
                     cfg,
                     now,
                     Some(&h.open_ports),
                     action,
-                    serde_json::json!({
-                        "host": h.ip,
-                        "port": port,
-                        "wordlist": "small"
-                    }),
+                    serde_json::to_value(&params).expect("params are valid JSON"),
                     bus,
                 );
                 if !allowed {
                     continue;
                 }
-                if oracle(&h.ip, service) {
-                    self.state.note_success(action, &h.ip, now);
-                    self.cracked_set.insert((h.ip.clone(), service.to_string()));
-                    self.cracked.push((h.ip.clone(), service.to_string()));
-                    self.xp += XP_PER_SERVICE_CRACK;
-                    bus.publish(EngineEvent::ServiceCracked {
-                        host: h.ip.clone(),
-                        service,
-                    });
-                    bus.publish(EngineEvent::PetXp {
-                        amount: XP_PER_SERVICE_CRACK,
-                        reason: format!("service credential cracked: {service}@{}", h.ip),
-                    });
-                    // Exfil child: parent gate satisfied per-target above.
-                    let path = format!("/loot/data_stolen/{service}@{}", h.ip);
-                    if self.gate(
-                        catalog,
-                        arms,
-                        scope,
-                        retry,
-                        cfg,
-                        now,
-                        None,
-                        "attack.exfil_file",
-                        serde_json::json!({
-                            "host": h.ip,
-                            "path": path,
-                            "max_bytes": 1_048_576
-                        }),
-                        bus,
-                    ) {
-                        let bytes = 64u64;
-                        self.loot.push((path.clone(), bytes));
-                        bus.publish(EngineEvent::LootRecorded { path, bytes });
+                // Execution seam: the watchdog-wrapped connector attempt
+                // ([`crate::attack`]). A miss is a miss; a malfunction or
+                // watchdog timeout is a failure — never a guessed crack
+                // (fail closed), and auditable (never silent).
+                match run_bruteforce(catalog, io.connector, action, &params, None) {
+                    Ok(outcome) if outcome.cracked => {
+                        self.state.note_success(action, &h.ip, now);
+                        self.cracked_set.insert((h.ip.clone(), service.to_string()));
+                        self.cracked.push((h.ip.clone(), service.to_string()));
+                        self.xp += XP_PER_SERVICE_CRACK;
+                        bus.publish(EngineEvent::ServiceCracked {
+                            host: h.ip.clone(),
+                            service,
+                        });
+                        bus.publish(EngineEvent::PetXp {
+                            amount: XP_PER_SERVICE_CRACK,
+                            reason: format!("service credential cracked: {service}@{}", h.ip),
+                        });
+                        // Secrets hygiene (§8.6): the credential rides the
+                        // engine books + the §8.8 potfile only — never the
+                        // event spine (events carry host+service).
+                        if let Some((user, password)) = &outcome.credential {
+                            io.store
+                                .record_cracked(&CrackedRecord {
+                                    host: h.ip.clone(),
+                                    service: service.to_string(),
+                                    user: user.clone(),
+                                    password: password.clone(),
+                                })
+                                .map_err(|e| format!("potfile: {e}"))?;
+                        }
+                        // Exfil child: parent gate satisfied per-target above.
+                        let path = format!("/loot/data_stolen/{service}@{}", h.ip);
+                        if self.gate(
+                            catalog,
+                            arms,
+                            scope,
+                            &retry,
+                            cfg,
+                            now,
+                            None,
+                            "attack.exfil_file",
+                            serde_json::json!({
+                                "host": h.ip,
+                                "path": path,
+                                "max_bytes": EXFIL_MAX_BYTES
+                            }),
+                            bus,
+                        ) {
+                            // Execution seam: the injected source fetches,
+                            // the cap enforces fail-closed, the taxonomy
+                            // stores the blob + typed record. A malfunction
+                            // is bookkept as a failure — never an invented
+                            // loot record.
+                            match execute_exfil(
+                                io.exfil_source,
+                                io.store,
+                                &h.ip,
+                                service,
+                                &path,
+                                EXFIL_MAX_BYTES,
+                            ) {
+                                Ok(out) => {
+                                    self.loot.push((out.path.clone(), out.bytes));
+                                    bus.publish(EngineEvent::LootRecorded {
+                                        path: out.path,
+                                        bytes: out.bytes,
+                                    });
+                                }
+                                Err(e) => {
+                                    self.state.note_failure("attack.exfil_file", &h.ip, now);
+                                    bus.publish(EngineEvent::DispatchDenied {
+                                        action: "attack.exfil_file".to_string(),
+                                        reason: format!("exfil failed: {e}"),
+                                    });
+                                }
+                            }
+                        }
                     }
-                } else {
-                    self.state.note_failure(action, &h.ip, now);
+                    Ok(_) => {
+                        self.state.note_failure(action, &h.ip, now);
+                    }
+                    Err(e) => {
+                        self.state.note_failure(action, &h.ip, now);
+                        bus.publish(EngineEvent::DispatchDenied {
+                            action: action.to_string(),
+                            reason: format!("attempt failed: {e}"),
+                        });
+                    }
                 }
             }
         }
@@ -451,21 +569,25 @@ mod tests {
         let hosts = demo_hosts();
         let arms = parity_arms();
         let retry = RetryPolicy::default();
+        // The real-I/O seam bundle the loop runs on (m3 wiring): sim
+        // fakes stand in for the device's ARP/service/file bindings.
+        let connector: Arc<Mutex<dyn ServiceConnector>> =
+            Arc::new(Mutex::new(crate::sim::DemoConnector));
+        let exfil_source = crate::sim::DemoExfilSource;
+        let root = temp_root("epochs");
+        let store = LootStore::new(&root);
+        let io = EngineIo {
+            hosts: &hosts,
+            connector: &connector,
+            exfil_source: &exfil_source,
+            store: &store,
+            power: PowerState::OnAc,
+        };
         // Epoch 1: full sweep. Epoch 2: idle tick (intervals not due).
         // Epoch 3: rescan due.
         for now in [T0, T0 + 1, T0 + DEFAULT_SCAN_INTERVAL_S] {
-            orch.step(
-                catalog,
-                &arms,
-                &scope(),
-                &retry,
-                cfg,
-                now,
-                &hosts,
-                &demo_oracle,
-                &mut bus,
-            )
-            .expect("epoch ok");
+            orch.step(catalog, &arms, &scope(), &retry, cfg, now, &io, &mut bus)
+                .expect("epoch ok");
         }
         (orch, bus.events().to_vec())
     }
@@ -515,6 +637,19 @@ mod tests {
         let mut orch = Orchestrator::new();
         orch.join = JoinState::joined("mesh-home");
         let mut bus = EventBus::new();
+        let hosts = demo_hosts();
+        let connector: Arc<Mutex<dyn ServiceConnector>> =
+            Arc::new(Mutex::new(crate::sim::DemoConnector));
+        let exfil_source = crate::sim::DemoExfilSource;
+        let root = temp_root("blacklist");
+        let store = LootStore::new(&root);
+        let io = EngineIo {
+            hosts: &hosts,
+            connector: &connector,
+            exfil_source: &exfil_source,
+            store: &store,
+            power: PowerState::OnAc,
+        };
         orch.step(
             &catalog,
             &parity_arms(),
@@ -522,11 +657,11 @@ mod tests {
             &RetryPolicy::default(),
             &EngineConfig::default(),
             T0,
-            &demo_hosts(),
-            &demo_oracle,
+            &io,
             &mut bus,
         )
         .expect("epoch ok");
+        std::fs::remove_dir_all(&root).ok();
         assert!(!orch.identified.contains("10.0.0.9"));
         assert!(!orch.cracked.iter().any(|(h, _)| h == "10.0.0.9"));
         // The blacklist denial itself is observable.
@@ -547,6 +682,19 @@ mod tests {
         let mut orch = Orchestrator::new();
         orch.join = JoinState::joined("mesh-home");
         let mut bus = EventBus::new();
+        let hosts = demo_hosts();
+        let connector: Arc<Mutex<dyn ServiceConnector>> =
+            Arc::new(Mutex::new(crate::sim::DemoConnector));
+        let exfil_source = crate::sim::DemoExfilSource;
+        let tax_root = temp_root("taxonomy");
+        let store = LootStore::new(&tax_root);
+        let io = EngineIo {
+            hosts: &hosts,
+            connector: &connector,
+            exfil_source: &exfil_source,
+            store: &store,
+            power: PowerState::OnAc,
+        };
         orch.step(
             &catalog,
             &parity_arms(),
@@ -554,11 +702,11 @@ mod tests {
             &RetryPolicy::default(),
             &cfg,
             T0,
-            &demo_hosts(),
-            &demo_oracle,
+            &io,
             &mut bus,
         )
         .expect("epoch ok");
+        std::fs::remove_dir_all(&tax_root).ok();
         let loot =
             std::fs::read_to_string(dir.join("loot").join("loot.jsonl")).expect("loot.jsonl");
         let lines: Vec<serde_json::Value> = loot
@@ -601,6 +749,18 @@ mod tests {
         orch.join = JoinState::joined("mesh-home");
         let arms = parity_arms();
         let hosts = demo_hosts();
+        let connector: Arc<Mutex<dyn ServiceConnector>> =
+            Arc::new(Mutex::new(crate::sim::DemoConnector));
+        let exfil_source = crate::sim::DemoExfilSource;
+        let tax_root = temp_root("consumers-tax");
+        let tax_store = LootStore::new(&tax_root);
+        let io = EngineIo {
+            hosts: &hosts,
+            connector: &connector,
+            exfil_source: &exfil_source,
+            store: &tax_store,
+            power: PowerState::OnAc,
+        };
         for now in [T0, T0 + 1, T0 + DEFAULT_SCAN_INTERVAL_S] {
             orch.step(
                 &catalog,
@@ -609,12 +769,12 @@ mod tests {
                 &RetryPolicy::default(),
                 &cfg,
                 now,
-                &hosts,
-                &demo_oracle,
+                &io,
                 &mut bus,
             )
             .expect("epoch ok");
         }
+        std::fs::remove_dir_all(&tax_root).ok();
 
         // Producer → reward/pet consumer: the ledger's books match.
         let ledger = ledger.lock().expect("ledger");
@@ -690,21 +850,23 @@ mod tests {
         let arms = parity_arms();
         let cfg = EngineConfig::default();
         let retry = RetryPolicy::default();
+        let connector: Arc<Mutex<dyn ServiceConnector>> =
+            Arc::new(Mutex::new(crate::sim::DemoConnector));
+        let exfil_source = crate::sim::DemoExfilSource;
+        let tax_root = temp_root("join-tax");
+        let tax_store = LootStore::new(&tax_root);
+        let io = EngineIo {
+            hosts: &hosts,
+            connector: &connector,
+            exfil_source: &exfil_source,
+            store: &tax_store,
+            power: PowerState::OnAc,
+        };
 
         // Unjoined epoch: the gate blocks — no discovery, no attacks, no
         // XP; the block is published (auditable, never silent).
-        orch.step(
-            &catalog,
-            &arms,
-            &scope(),
-            &retry,
-            &cfg,
-            T0,
-            &hosts,
-            &demo_oracle,
-            &mut bus,
-        )
-        .expect("blocked epoch is ok");
+        orch.step(&catalog, &arms, &scope(), &retry, &cfg, T0, &io, &mut bus)
+            .expect("blocked epoch is ok");
         let kinds: Vec<&str> = bus.events().iter().map(|e| e.kind()).collect();
         assert_eq!(
             kinds.iter().filter(|k| **k == "join_gate_blocked").count(),
@@ -736,11 +898,11 @@ mod tests {
             &retry,
             &cfg,
             T0 + 1,
-            &hosts,
-            &demo_oracle,
+            &io,
             &mut bus,
         )
         .expect("joined epoch ok");
+        std::fs::remove_dir_all(&tax_root).ok();
         let kinds: Vec<&str> = bus.events().iter().map(|e| e.kind()).collect();
         assert!(
             kinds.contains(&"hosts_discovered"),
@@ -752,5 +914,233 @@ mod tests {
             1,
             "the gate never blocks a joined loop"
         );
+    }
+
+    /// §7/§8.4/§8.8 wiring contract (this task's seam): the loop runs on
+    /// the real-I/O seam bundle — hosts in, connector cracks + injected
+    /// exfil source through the watchdog/cap paths — and the §8.8
+    /// taxonomy on disk agrees with the engine's books exactly (potfile
+    /// lines = cracks with credentials, stolen manifest + blobs = loot
+    /// records), while the event spine stays credential-free (§8.6) and
+    /// the run report round-trips typed.
+    #[test]
+    fn io_seams_feed_cracks_exfil_and_the_loot_taxonomy() {
+        use crate::loot::{CrackedRecord, ReportDoc, StolenRecord};
+
+        let catalog = Catalog::load_generated().expect("generated catalog");
+        let root = temp_root("io-taxonomy");
+        let store = LootStore::new(&root);
+        let hosts = demo_hosts();
+        let connector: Arc<Mutex<dyn ServiceConnector>> =
+            Arc::new(Mutex::new(crate::sim::DemoConnector));
+        let exfil_source = crate::sim::DemoExfilSource;
+        let io = EngineIo {
+            hosts: &hosts,
+            connector: &connector,
+            exfil_source: &exfil_source,
+            store: &store,
+            power: PowerState::OnAc,
+        };
+
+        let mut orch = Orchestrator::new();
+        orch.join = JoinState::joined("mesh-home");
+        let mut bus = EventBus::new();
+        orch.step(
+            &catalog,
+            &parity_arms(),
+            &scope(),
+            &RetryPolicy::default(),
+            &EngineConfig::default(),
+            T0,
+            &io,
+            &mut bus,
+        )
+        .expect("epoch ok");
+
+        // Connector-driven cracks: exactly the demo oracle's answers.
+        assert_eq!(orch.cracked.len(), 3, "connector cracks land");
+        assert!(orch
+            .cracked
+            .contains(&("10.0.0.52".to_string(), "ssh".into())));
+        assert!(orch
+            .cracked
+            .contains(&("10.0.0.31".to_string(), "ftp".into())));
+        assert!(orch
+            .cracked
+            .contains(&("10.0.0.31".to_string(), "smb".into())));
+
+        // Producer → potfile consumer: one credential record per crack,
+        // hosts matching the engine's books (secrets in the books only).
+        let pot_raw =
+            std::fs::read_to_string(root.join("potfile/crackedpwd.jsonl")).expect("potfile");
+        let pot: Vec<CrackedRecord> = pot_raw
+            .lines()
+            .filter(|l| !l.is_empty())
+            .map(|l| serde_json::from_str(l).expect("typed"))
+            .collect();
+        assert_eq!(pot.len(), orch.cracked.len(), "potfile mirrors the books");
+        let mut pot_hosts: Vec<&str> = pot.iter().map(|r| r.host.as_str()).collect();
+        pot_hosts.sort();
+        let mut book_hosts: Vec<&str> = orch.cracked.iter().map(|(h, _)| h.as_str()).collect();
+        book_hosts.sort();
+        assert_eq!(pot_hosts, book_hosts);
+        assert!(pot
+            .iter()
+            .all(|r| !r.user.is_empty() && !r.password.is_empty()));
+
+        // Producer → stolen taxonomy: manifest lines + blobs on disk,
+        // bytes exactly what the injected source produced.
+        let stolen_raw = std::fs::read_to_string(root.join("loot/data_stolen/stolen.jsonl"))
+            .expect("stolen manifest");
+        let stolen: Vec<StolenRecord> = stolen_raw
+            .lines()
+            .filter(|l| !l.is_empty())
+            .map(|l| serde_json::from_str(l).expect("typed"))
+            .collect();
+        assert_eq!(stolen.len(), orch.loot.len(), "stolen mirrors the books");
+        assert!(stolen.iter().all(|r| r.bytes == 64), "demo source size");
+        let blobs = std::fs::read_dir(root.join("loot/data_stolen"))
+            .expect("data_stolen")
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().is_some_and(|x| x == "bin"))
+            .count();
+        assert_eq!(blobs, orch.loot.len(), "every record has its blob");
+        assert_eq!(
+            bus.events()
+                .iter()
+                .filter(|e| matches!(e, EngineEvent::LootRecorded { .. }))
+                .count(),
+            orch.loot.len(),
+            "one loot event per exfil"
+        );
+
+        // §8.6 secrets hygiene: crack events carry host+service only —
+        // no credential field anywhere on the event spine.
+        for ev in bus.events() {
+            if matches!(ev, EngineEvent::ServiceCracked { .. }) {
+                let v: serde_json::Value = serde_json::from_str(&ev.to_jsonl()).expect("json");
+                let obj = v.as_object().expect("object");
+                assert!(
+                    obj.keys()
+                        .all(|k| ["event", "host", "service"].contains(&k.as_str())),
+                    "crack event leaks beyond host+service: {obj:?}"
+                );
+            }
+        }
+
+        // The run report (§9-M3 artifact) round-trips from the books.
+        let doc = ReportDoc {
+            generated_epoch_s: T0,
+            hosts_discovered: hosts.len(),
+            cracked: orch.cracked.clone(),
+            loot: orch.loot.clone(),
+            findings: orch.findings.clone(),
+            xp: orch.xp,
+        };
+        let report = store.write_report(&doc).expect("report written");
+        let latest: ReportDoc = serde_json::from_str(
+            &std::fs::read_to_string(root.join("loot/reports/latest.json")).expect("latest"),
+        )
+        .expect("typed report");
+        assert_eq!(latest, doc);
+        assert_eq!(
+            std::fs::read_to_string(&report).expect("dated"),
+            std::fs::read_to_string(root.join("loot/reports/latest.json")).expect("latest")
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Battery-aware retry seam (§9-M3 exit: "retry-delay respecting
+    /// battery"): critical battery pauses the armed sweep — audibly
+    /// (`AttackSweepPaused`, never silent) — while discovery/identify
+    /// still run and no credential is spent; low battery keeps attacks
+    /// flowing (the delay stretch itself is pure policy, pinned in
+    /// `loot.rs`); AC never pauses.
+    #[test]
+    fn battery_gates_the_attack_sweep() {
+        let catalog = Catalog::load_generated().expect("generated catalog");
+
+        // Critical battery: the sweep pauses, the pause is auditable,
+        // discovery/identify still run, nothing is cracked or stored.
+        let root = temp_root("battery-crit");
+        let store = LootStore::new(&root);
+        let hosts = demo_hosts();
+        let connector: Arc<Mutex<dyn ServiceConnector>> =
+            Arc::new(Mutex::new(crate::sim::DemoConnector));
+        let exfil_source = crate::sim::DemoExfilSource;
+        let io = EngineIo {
+            hosts: &hosts,
+            connector: &connector,
+            exfil_source: &exfil_source,
+            store: &store,
+            power: PowerState::Battery { pct: 4 },
+        };
+        let mut orch = Orchestrator::new();
+        orch.join = JoinState::joined("mesh-home");
+        let mut bus = EventBus::new();
+        orch.step(
+            &catalog,
+            &parity_arms(),
+            &scope(),
+            &RetryPolicy::default(),
+            &EngineConfig::default(),
+            T0,
+            &io,
+            &mut bus,
+        )
+        .expect("paused epoch ok");
+        let pauses: Vec<_> = bus
+            .events()
+            .iter()
+            .filter(|e| matches!(e, EngineEvent::AttackSweepPaused { .. }))
+            .collect();
+        assert_eq!(pauses.len(), 1, "the pause is published exactly once");
+        assert!(orch.cracked.is_empty(), "critical battery cracks nothing");
+        assert!(orch.loot.is_empty());
+        assert!(
+            !root.join("potfile/crackedpwd.jsonl").exists(),
+            "no credential reaches the potfile"
+        );
+        let kinds: Vec<&str> = bus.events().iter().map(|e| e.kind()).collect();
+        assert!(
+            kinds.contains(&"hosts_discovered"),
+            "discovery still runs on battery"
+        );
+        assert!(!orch.identified.is_empty(), "identify still runs");
+        std::fs::remove_dir_all(&root).ok();
+
+        // Low battery: attacks keep flowing (the stretch applies to
+        // retry cooldowns, not to first attempts).
+        let root = temp_root("battery-low");
+        let store = LootStore::new(&root);
+        let io = EngineIo {
+            hosts: &hosts,
+            connector: &connector,
+            exfil_source: &exfil_source,
+            store: &store,
+            power: PowerState::Battery { pct: 10 },
+        };
+        let mut orch = Orchestrator::new();
+        orch.join = JoinState::joined("mesh-home");
+        let mut bus = EventBus::new();
+        orch.step(
+            &catalog,
+            &parity_arms(),
+            &scope(),
+            &RetryPolicy::default(),
+            &EngineConfig::default(),
+            T0,
+            &io,
+            &mut bus,
+        )
+        .expect("low-battery epoch ok");
+        assert!(
+            !bus.events()
+                .iter()
+                .any(|e| matches!(e, EngineEvent::AttackSweepPaused { .. })),
+            "low battery does not pause"
+        );
+        assert_eq!(orch.cracked.len(), 3, "low battery still cracks");
+        std::fs::remove_dir_all(&root).ok();
     }
 }

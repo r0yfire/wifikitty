@@ -57,7 +57,7 @@ pub struct ScopePolicy {
 /// Outcome-aware retry cooldowns (Bjorn pattern: `failed_retry_delay` /
 /// `success_retry_delay` bookkeeping, the "battery" per (action, target)).
 /// Pure policy evaluated against the injected clock.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct RetryPolicy {
     pub enabled: bool,
     /// Cooldown before a failed (action, target) may be retried.

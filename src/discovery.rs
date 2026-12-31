@@ -497,8 +497,9 @@ mod tests {
     /// new-host detection riding the event spine.
     #[test]
     fn discovery_output_feeds_the_post_join_loop() {
-        use crate::engine::{demo_oracle, EngineConfig, Orchestrator};
+        use crate::engine::{EngineConfig, EngineIo, Orchestrator};
         use crate::join::{JoinState, JoinSupervisor};
+        use crate::loot::PowerState;
         use crate::sim::FakeHost;
         use crate::sim::{DemoJoinView, DEMO_JOIN_SSID};
 
@@ -527,6 +528,29 @@ mod tests {
             hosts.push(id.to_engine_host(0)); // vulns are vuln_scan's book
         }
 
+        // The loop runs on the real-I/O seam bundle (m3 wiring): sim
+        // fakes stand in for the device's service/file bindings.
+        let connector: std::sync::Arc<std::sync::Mutex<dyn crate::attack::ServiceConnector>> =
+            std::sync::Arc::new(std::sync::Mutex::new(crate::sim::DemoConnector));
+        let exfil_source = crate::sim::DemoExfilSource;
+        let tax_root = std::env::temp_dir().join(format!(
+            "wifikitty-discovery-tax-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&tax_root).expect("temp root");
+        let store = crate::loot::LootStore::new(&tax_root);
+        let io = EngineIo {
+            hosts: &hosts,
+            connector: &connector,
+            exfil_source: &exfil_source,
+            store: &store,
+            power: PowerState::OnAc,
+        };
+
         orch.step(
             &catalog,
             &parity_arms(),
@@ -534,11 +558,11 @@ mod tests {
             &RetryPolicy::default(),
             &EngineConfig::default(),
             T0,
-            &hosts,
-            &demo_oracle,
+            &io,
             &mut bus,
         )
         .expect("epoch ok");
+        std::fs::remove_dir_all(&tax_root).ok();
         assert!(
             !orch.identified.is_empty(),
             "the pipeline identified hosts from connector output"
