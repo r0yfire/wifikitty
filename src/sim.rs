@@ -1037,4 +1037,132 @@ mod tests {
             .iter()
             .any(|e| matches!(e, EngineEvent::LootRecorded { bytes, .. } if *bytes > 0)));
     }
+
+    /// §7/§8.3/§8.5 wiring contract — the full downstream chain: capture
+    /// evidence → verified acceptance → manifest → durable persistence →
+    /// reload (the replay boundary) → sidecar-gated crack-sync consumer →
+    /// reward ledger. Partial-only captures are never uploaded; verified
+    /// cracks flow XP exactly once per stream; consumer-side state
+    /// transitions survive re-persistence (sync loss becomes replay).
+    #[test]
+    fn manifests_feed_sidecar_gated_crack_sync_and_reward() {
+        use crate::rewards::RewardLedger;
+        use crate::state_store::StateStore;
+        use std::sync::{Arc, Mutex};
+
+        // --- Producer: driver evidence → acceptance → manifest rows ---
+        let aps = demo_aps();
+        let mut driver = FakeRadioDriver::new(aps.clone());
+        let bsses = driver.scan().expect("monitor-phase scan");
+        let mut manifest = ManifestStore::new();
+        for bss in &bsses {
+            let lever = select_lever(bss.pmf);
+            let evidence = driver.apply_lever(lever, &bss.bssid).expect("known bssid");
+            let quality = accept_capture(&evidence).expect("demo APs yield usable evidence");
+            manifest.record_capture(
+                &bss.bssid,
+                &bss.ssid,
+                bss.channel,
+                bss.pmf,
+                quality,
+                DEMO_NOW_EPOCH_S,
+            );
+        }
+        assert_eq!(
+            manifest.get("02:aa:bb:00:00:01").unwrap().quality,
+            CaptureQuality::Eapol
+        );
+        assert_eq!(
+            manifest.get("02:aa:bb:00:00:02").unwrap().quality,
+            CaptureQuality::Pmkid
+        );
+        assert_eq!(
+            manifest.get("02:aa:bb:00:00:03").unwrap().quality,
+            CaptureQuality::Partial
+        );
+
+        // --- Durable boundary (§8.8 manifests/): persist + reload ---
+        let root = std::env::temp_dir().join(format!(
+            "wifikitty-sim-manifests-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let store = StateStore::new(&root);
+        store.save_manifests(&manifest).expect("persist");
+        let reloaded = store.load_manifests().expect("load").expect("saved");
+        assert_eq!(reloaded.len(), manifest.len());
+
+        // --- Consumer side: sidecars gate the upload queue (§8.3) ---
+        let crackable_bssids: Vec<String> = reloaded
+            .iter()
+            .map(|e| e.sidecar(&format!("/captures/{}.pcap", e.bssid)))
+            .filter(|s| s.crackable)
+            .map(|s| s.bssid)
+            .collect();
+        assert_eq!(
+            crackable_bssids,
+            vec![
+                "02:aa:bb:00:00:01".to_string(),
+                "02:aa:bb:00:00:02".to_string()
+            ],
+            "partial-only captures are never uploaded"
+        );
+
+        // --- Crack-sync consumer + reward/pet ledger observer ---
+        let mut bus = EventBus::new();
+        let ledger = Arc::new(Mutex::new(RewardLedger::default()));
+        let sink = ledger.clone();
+        bus.subscribe(move |event: &EngineEvent| {
+            sink.lock()
+                .expect("ledger")
+                .consume(event, DEMO_NOW_EPOCH_S)
+        });
+        let mut working = reloaded;
+        for bssid in &crackable_bssids {
+            let ap = aps
+                .iter()
+                .find(|a| &a.bssid == bssid)
+                .expect("fake backend row");
+            let cracked = ap.crackable;
+            bus.publish(EngineEvent::CrackSync {
+                bssid: bssid.clone(),
+                cracked,
+            });
+            if cracked && working.mark_cracked(bssid, DEMO_NOW_EPOCH_S + 1).is_ok() {
+                bus.publish(EngineEvent::Reward {
+                    bssid: bssid.clone(),
+                    delta: XP_PER_CRACK,
+                });
+                bus.publish(EngineEvent::PetXp {
+                    amount: XP_PER_CRACK,
+                    reason: format!("handshake cracked: {}", ap.ssid),
+                });
+            }
+        }
+        // The client-less lab AP never reaches the crack backend at all.
+        assert!(!bus.events().iter().any(
+            |e| matches!(e, EngineEvent::CrackSync { bssid, .. } if bssid == "02:aa:bb:00:00:03")
+        ));
+
+        // --- Consumer-side transitions are durable (replay, not loss) ---
+        store.save_manifests(&working).expect("re-persist");
+        let final_state = store.load_manifests().expect("load").expect("saved");
+        assert_eq!(final_state.count_state(ManifestState::Cracked), 2);
+        assert_eq!(
+            final_state.get("02:aa:bb:00:00:03").unwrap().state,
+            ManifestState::Captured
+        );
+
+        // --- Reward/pet consumer agreement (both streams, no doubles) ---
+        let ledger = ledger.lock().expect("ledger");
+        assert_eq!(ledger.xp, 2 * XP_PER_CRACK);
+        assert_eq!(ledger.composite_delta, 2 * XP_PER_CRACK);
+        assert_eq!(ledger.cracks, 2);
+        assert_eq!(ledger.kill_feed.len(), 2);
+        drop(ledger);
+        std::fs::remove_dir_all(&root).ok();
+    }
 }

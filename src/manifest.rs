@@ -4,10 +4,21 @@
 //! (wifi-sapper manifest + cyd_loki NVS-persistence precedent). The
 //! manifest is the durable record the crack-sync backends and the reward
 //! loop consume — sync loss becomes replay, not data loss.
+//!
+//! Captures are graded for crackability **at capture time** (§8.3): every
+//! verified entry carries a [`CaptureSidecar`] (hashcat-22000 metadata)
+//! so the crack loop never re-parses pcaps (pwn-companion pattern), and
+//! partial-only captures are marked uncrackable — they are never uploaded.
 
 use std::io::Write;
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
+
+/// hashcat mode for verified WPA capture material (§8.3): 22000 =
+/// WPA-PBKDF2-PMKID+EAPOL. Sidecars carry this so the crack loop is a
+/// pure metadata consumer — no pcap re-parsing, ever.
+pub const HASHCAT_MODE_WPA: u16 = 22000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -52,7 +63,46 @@ pub enum CaptureOutcome {
     Duplicate,
 }
 
-#[derive(Debug, Clone, Default)]
+/// Crack-loop metadata written alongside a capture (§8.3 sidecar): quality,
+/// hashcat mode, and the upload decision, frozen at capture time. The
+/// crack-sync backends and the reward loop read sidecars — the pcap is
+/// only ever opened by hashcat itself.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CaptureSidecar {
+    pub bssid: String,
+    pub ssid: String,
+    pub channel: u16,
+    pub pmf: bool,
+    pub quality: CaptureQuality,
+    /// Always [`HASHCAT_MODE_WPA`] for verified material (22000).
+    pub hashcat_mode: u16,
+    /// Verified crackable material only (PMKID or full EAPOL): partial
+    /// captures are recorded but **never uploaded** — no false-positive
+    /// crack attempts, no wasted upload window (§8.3).
+    pub crackable: bool,
+    pub pcap_path: String,
+}
+
+impl ManifestEntry {
+    /// The sidecar for this entry's capture file. Grading is frozen here:
+    /// `crackable` iff the verified acceptance produced PMKID or EAPOL
+    /// material ([`crate::radio::accept_capture`] is the only producer of
+    /// manifest rows, so the manifest never sees unverified captures).
+    pub fn sidecar(&self, pcap_path: &str) -> CaptureSidecar {
+        CaptureSidecar {
+            bssid: self.bssid.clone(),
+            ssid: self.ssid.clone(),
+            channel: self.channel,
+            pmf: self.pmf,
+            quality: self.quality,
+            hashcat_mode: HASHCAT_MODE_WPA,
+            crackable: matches!(self.quality, CaptureQuality::Pmkid | CaptureQuality::Eapol),
+            pcap_path: pcap_path.to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct ManifestStore {
     entries: Vec<ManifestEntry>,
 }
@@ -184,6 +234,26 @@ impl ManifestStore {
         w.write_all(self.to_jsonl().as_bytes())
             .map_err(|e| e.to_string())
     }
+
+    /// Durable persistence (§8.8 `manifests/`): write the whole store as
+    /// per-target JSONL. Parent directories are created.
+    pub fn save_to_path(&self, path: &Path) -> Result<(), String> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("manifests dir: {e}"))?;
+        }
+        std::fs::write(path, self.to_jsonl()).map_err(|e| format!("manifest write: {e}"))
+    }
+
+    /// Load a durable manifest. `Ok(None)` = first boot (no file);
+    /// `Err` = malformed JSONL (fail closed: the crack loop replays
+    /// submissions instead of trusting a corrupt record).
+    pub fn load_from_path(path: &Path) -> Result<Option<Self>, String> {
+        if !path.exists() {
+            return Ok(None);
+        }
+        let text = std::fs::read_to_string(path).map_err(|e| format!("manifest read: {e}"))?;
+        Ok(Some(Self::from_jsonl(&text)?))
+    }
 }
 
 #[cfg(test)]
@@ -256,5 +326,105 @@ mod tests {
         let line = text.lines().next().expect("first entry");
         let dup = format!("{line}\n{line}\n");
         assert!(ManifestStore::from_jsonl(&dup).is_err());
+    }
+
+    /// §8.3 sidecar contract: crackability is graded at capture time and
+    /// frozen into metadata — the crack loop consumes sidecars, never
+    /// pcaps, and partial captures are never uploadable.
+    #[test]
+    fn sidecar_freezes_crackability_grading() {
+        let mut s = ManifestStore::new();
+        s.record_capture(B1, "home", 6, false, CaptureQuality::Eapol, 100);
+        s.record_capture(
+            "02:00:00:00:00:02",
+            "cafe",
+            11,
+            true,
+            CaptureQuality::Pmkid,
+            101,
+        );
+        s.record_capture(
+            "02:00:00:00:00:03",
+            "lab",
+            1,
+            false,
+            CaptureQuality::Partial,
+            102,
+        );
+        let verified = s.get(B1).unwrap().sidecar("/captures/home.pcap");
+        assert!(verified.crackable);
+        assert_eq!(verified.hashcat_mode, HASHCAT_MODE_WPA);
+        assert_eq!(verified.hashcat_mode, 22000);
+        let pmkid = s
+            .get("02:00:00:00:00:02")
+            .unwrap()
+            .sidecar("/captures/cafe.pcap");
+        assert!(pmkid.crackable);
+        // Partial-only material is recorded but never uploaded.
+        let partial = s
+            .get("02:00:00:00:00:03")
+            .unwrap()
+            .sidecar("/captures/lab.pcap");
+        assert!(!partial.crackable);
+        assert_eq!(partial.quality, CaptureQuality::Partial);
+        // Sidecars serialize as the metadata contract consumers read.
+        let json = serde_json::to_value(&verified).expect("serialize");
+        assert_eq!(json["quality"], "eapol");
+        assert_eq!(json["hashcat_mode"], 22000);
+        assert_eq!(json["crackable"], true);
+        assert_eq!(json["pcap_path"], "/captures/home.pcap");
+    }
+
+    /// §8.8 durable-manifest contract: states + grading survive the
+    /// on-disk round-trip (replay, not data loss); first boot is `None`;
+    /// a corrupt file fails closed.
+    #[test]
+    fn durable_manifest_roundtrip_and_fail_closed() {
+        let dir = std::env::temp_dir().join(format!(
+            "wifikitty-manifest-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let path = dir.join("manifests").join("manifests.jsonl");
+        // First boot: no file, no crash.
+        assert_eq!(
+            ManifestStore::load_from_path(&path).expect("first boot"),
+            None
+        );
+
+        let mut s = ManifestStore::new();
+        s.record_capture(B1, "home", 6, false, CaptureQuality::Eapol, 100);
+        s.record_capture(
+            "02:00:00:00:00:02",
+            "cafe",
+            11,
+            true,
+            CaptureQuality::Pmkid,
+            101,
+        );
+        s.mark_submitted(B1, 200).expect("captured -> submitted");
+        s.mark_cracked(B1, 300).expect("submitted -> cracked");
+        s.save_to_path(&path).expect("save");
+
+        let loaded = ManifestStore::load_from_path(&path)
+            .expect("load")
+            .expect("file exists");
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded.get(B1).unwrap().state, ManifestState::Cracked);
+        assert_eq!(loaded.get(B1).unwrap().quality, CaptureQuality::Eapol);
+        assert_eq!(
+            loaded.get("02:00:00:00:00:02").unwrap().state,
+            ManifestState::Captured
+        );
+        assert!(loaded.get("02:00:00:00:00:02").unwrap().pmf);
+        assert_eq!(loaded.count_state(ManifestState::Cracked), 1);
+
+        // Corrupt record → fail closed (crack-sync replays, never trusts).
+        std::fs::write(&path, "{corrupt\n").expect("corrupt");
+        assert!(ManifestStore::load_from_path(&path).is_err());
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

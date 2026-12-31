@@ -172,11 +172,36 @@ fn cmd_engine() -> ExitCode {
             return ExitCode::FAILURE;
         }
     }
+    // The audit ring is cumulative across restarts (§8.8 durability):
+    // require the ring to END with this run's events, byte-identical.
     match store.audit_len() {
-        Ok(n) if n == bus.events().len() => {}
-        other => {
-            eprintln!("engine failed: audit ring incomplete: {other:?}");
+        Err(e) => {
+            eprintln!("engine failed: audit ring: {e}");
             return ExitCode::FAILURE;
+        }
+        Ok(n) if n < bus.events().len() => {
+            eprintln!(
+                "engine failed: audit ring incomplete: {n} < {}",
+                bus.events().len()
+            );
+            return ExitCode::FAILURE;
+        }
+        Ok(_) if bus.events().is_empty() => {}
+        Ok(_) => {
+            let raw = std::fs::read_to_string(store.audit_path()).expect("audit file");
+            let lines: Vec<serde_json::Value> = raw
+                .lines()
+                .filter(|l| !l.is_empty())
+                .map(|l| serde_json::from_str(l).expect("valid audit JSONL"))
+                .collect();
+            let tail = &lines[lines.len() - bus.events().len()..];
+            for (event, line) in bus.events().iter().zip(tail) {
+                let expected = serde_json::to_value(event).expect("event serialization");
+                if *line != expected {
+                    eprintln!("engine failed: audit tail mismatch: {line} != {expected}");
+                    return ExitCode::FAILURE;
+                }
+            }
         }
     }
     eprintln!(

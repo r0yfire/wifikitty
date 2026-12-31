@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::event_bus::EngineEvent;
+use crate::manifest::ManifestStore;
 
 /// Schema version of `state/engine_state.json`. Bump on incompatible
 /// changes; loaders reject anything they don't know (§8.8 "versioned").
@@ -115,6 +116,23 @@ impl StateStore {
 
     pub fn audit_path(&self) -> PathBuf {
         self.root.join("logs").join("audit.jsonl")
+    }
+
+    /// §8.8 `manifests/`: the per-target durable manifest record the
+    /// crack-sync backends and reward loop consume.
+    pub fn manifests_path(&self) -> PathBuf {
+        self.root.join("manifests").join("manifests.jsonl")
+    }
+
+    /// Persist the manifest store under the §8.8 root.
+    pub fn save_manifests(&self, store: &ManifestStore) -> Result<(), String> {
+        store.save_to_path(&self.manifests_path())
+    }
+
+    /// Load the durable manifest (`Ok(None)` = first boot; `Err` =
+    /// corrupt — fail closed, replay submissions instead of trusting it).
+    pub fn load_manifests(&self) -> Result<Option<ManifestStore>, String> {
+        ManifestStore::load_from_path(&self.manifests_path())
     }
 
     /// Persist the versioned engine state (§8.8 `state/`).
@@ -273,6 +291,48 @@ mod tests {
         // The serialized audit line carries no secret anywhere.
         let line = out.to_string();
         assert!(!line.contains("hunter2") && !line.contains("sk-abc") && !line.contains("s3cret"));
+    }
+
+    /// §8.8 root contract: the store places + round-trips the manifest
+    /// under `manifests/`, alongside state/ and logs/.
+    #[test]
+    fn manifests_persist_under_the_data_root() {
+        use crate::manifest::{CaptureQuality, ManifestState};
+        let root = temp_root("manifests");
+        let store = StateStore::new(&root);
+        assert_eq!(
+            store.manifests_path(),
+            root.join("manifests").join("manifests.jsonl")
+        );
+        // First boot.
+        assert_eq!(store.load_manifests().expect("first boot"), None);
+        let mut manifests = crate::manifest::ManifestStore::new();
+        manifests.record_capture(
+            "02:aa:bb:00:00:01",
+            "mesh-home",
+            6,
+            false,
+            CaptureQuality::Eapol,
+            1_700_000_000,
+        );
+        manifests
+            .mark_submitted("02:aa:bb:00:00:01", 1_700_000_100)
+            .expect("submit");
+        store.save_manifests(&manifests).expect("save");
+        // Also proves the §8.8 layout coexists: state + logs + manifests.
+        store.save_state(&sample_state()).expect("state");
+        store.audit(&EngineEvent::Scan { aps: 1 }).expect("audit");
+        let loaded = store.load_manifests().expect("load").expect("saved");
+        assert_eq!(
+            loaded.get("02:aa:bb:00:00:01").unwrap().state,
+            ManifestState::Submitted
+        );
+        assert_eq!(
+            loaded.get("02:aa:bb:00:00:01").unwrap().quality,
+            CaptureQuality::Eapol
+        );
+        assert!(store.state_path().exists() && store.audit_path().exists());
+        std::fs::remove_dir_all(&root).ok();
     }
 
     /// §8.8 audit-ring contract: durable JSONL, valid tagged events,
