@@ -71,9 +71,17 @@ the current work program, since M1's radio work needs the deferred Pi.
 > gating chain, parity row 5), **and** the engine loop now runs on the
 > full `EngineIo` seam bundle (c52a3be — connector-driven cracks, cap-
 > enforced exfil, §8.8 taxonomy + report, battery-aware retry; parity
-> rows 7/9/10). What remains hardware-bound: the device-side bindings
-> themselves (STA/portal, ARP/scan/probe, service connectors, file
-> fetches) — the engine consumes them through the injected seams.
+> rows 7/9/10). **M3 exit met host-side** (41dd6a4): `wifikitty lab`
+> runs the §9-M3 acceptance unattended — autonomous join → ARP-sweep +
+> identify discovery bridged into the loop → watchdog-gated cracks →
+> cap-enforced exfil → typed report — with a critical-battery epoch
+> pausing the armed sweep audibly mid-run and a due-rescan epoch after
+> it; every step is a built-in self-check (join order, scoped discovery
+> events, pause-before-crack ordering, books↔taxonomy↔ledger↔audit
+> agreement, report round-trip). What remains hardware-bound: the
+> device-side bindings themselves (STA/portal, ARP/scan/probe, service
+> connectors, file fetches) — the engine consumes them through the
+> injected seams.
 
 Ordered, each independently shippable with host checks green:
 
