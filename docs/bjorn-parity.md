@@ -86,8 +86,18 @@ the current work program, since M1's radio work needs the deferred Pi.
 > floor, default-off charm arms, LLM-never-decides proven at the seam);
 > parity row 11 closed at seam level. The e-ink face service landed at
 > seam level (`src/eink.rs`, e075a30 — pure pet-state→face projection +
-> `EinkDriver` + fake surface, contract-pinned); the 48h unattended
-> duty demo follows (m4-duty-demo). What
+> `EinkDriver` + fake surface, contract-pinned). **The §9-M4 exit
+> itself** (`wifikitty pet`, 3cc1b77): the 48h unattended duty cycle
+> runs host-side with built-in self-checks — mood commits the full
+> ladder path exactly once (Content→Excited→Content→Bored→Sleeping→
+> Bored, hysteresis honored), the sweep pauses audibly on every
+> critical-battery epoch with the potfile pinned stable across the
+> pause, 56 narrations all answered by the offline template floor
+> (no model backends attached — never silent, silence gap bounded by
+> the hourly cadence), faces render through the driver seam with
+> pause-reason lines surfacing duty cycling, and the pet layer reboots
+> mid-hysteresis from §8.8 durable state with the commit landing
+> exactly once. What
 > remains hardware-bound: the
 > device-side bindings themselves (STA/portal, ARP/scan/probe, service
 > connectors, file fetches) — the engine consumes them through the
