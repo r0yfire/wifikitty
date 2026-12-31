@@ -33,6 +33,13 @@ pub enum EngineEvent {
     SkippedAlreadyCaptured {
         bssid: String,
     },
+    /// Never-captured backoff (§8.5, wifi-sapper ADR-0061 pattern): the
+    /// BSS has resisted capture repeatedly; retry delays grow (capped) so
+    /// levers go where captures happen — strategic patience layered over
+    /// the tactical decaying blacklist.
+    SkippedBackoff {
+        bssid: String,
+    },
     LeverSelected {
         bssid: String,
         lever: &'static str,
@@ -54,6 +61,19 @@ pub enum EngineEvent {
         bssid: String,
     },
     Submitted {
+        bssid: String,
+    },
+    /// Reverify started (§8.5, wifi-sapper rotated-PSK pattern): a
+    /// cracked target's reverify interval elapsed — it is re-levered to
+    /// detect PSK rotation. The row goes back in flight; a failed
+    /// reverify restores it (a crack is never lost to one bad capture).
+    ReverifyStarted {
+        bssid: String,
+    },
+    /// PSK rotation confirmed: a reverify crack produced a PSK differing
+    /// from the stored one. Secrets hygiene: the event carries no PSK —
+    /// the manifest stores it and the audit path redacts it.
+    PskRotated {
         bssid: String,
     },
     CrackSync {
@@ -98,12 +118,15 @@ impl EngineEvent {
             EngineEvent::Scan { .. } => "scan",
             EngineEvent::SkippedBlacklisted { .. } => "skipped_blacklisted",
             EngineEvent::SkippedAlreadyCaptured { .. } => "skipped_already_captured",
+            EngineEvent::SkippedBackoff { .. } => "skipped_backoff",
             EngineEvent::LeverSelected { .. } => "lever_selected",
             EngineEvent::DispatchDenied { .. } => "dispatch_denied",
             EngineEvent::CaptureVerified { .. } => "capture_verified",
             EngineEvent::CaptureRejected { .. } => "capture_rejected",
             EngineEvent::ManifestAppended { .. } => "manifest_appended",
             EngineEvent::Submitted { .. } => "submitted",
+            EngineEvent::ReverifyStarted { .. } => "reverify_started",
+            EngineEvent::PskRotated { .. } => "psk_rotated",
             EngineEvent::CrackSync { .. } => "crack_sync",
             EngineEvent::Reward { .. } => "reward",
             EngineEvent::PetXp { .. } => "pet_xp",
@@ -305,6 +328,7 @@ mod tests {
             EngineEvent::Scan { aps: 0 },
             EngineEvent::SkippedBlacklisted { bssid: "b".into() },
             EngineEvent::SkippedAlreadyCaptured { bssid: "b".into() },
+            EngineEvent::SkippedBackoff { bssid: "b".into() },
             EngineEvent::LeverSelected {
                 bssid: "b".into(),
                 lever: "passive",
@@ -320,6 +344,8 @@ mod tests {
             EngineEvent::CaptureRejected { bssid: "b".into() },
             EngineEvent::ManifestAppended { bssid: "b".into() },
             EngineEvent::Submitted { bssid: "b".into() },
+            EngineEvent::ReverifyStarted { bssid: "b".into() },
+            EngineEvent::PskRotated { bssid: "b".into() },
             EngineEvent::CrackSync {
                 bssid: "b".into(),
                 cracked: true,
@@ -347,7 +373,7 @@ mod tests {
                 bytes: 0,
             },
         ];
-        assert_eq!(samples.len(), 16, "every EngineEvent variant is covered");
+        assert_eq!(samples.len(), 19, "every EngineEvent variant is covered");
         for ev in &samples {
             let parsed: serde_json::Value =
                 serde_json::from_str(&ev.to_jsonl()).expect("valid JSONL");

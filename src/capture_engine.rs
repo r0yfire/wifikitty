@@ -6,7 +6,9 @@
 //! ([`crate::radio::RadioDriver`]) → verified acceptance (§8.3, no
 //! false-positive XP) → durable manifests → async crack-sync (§8.5
 //! backend pipeline: wpa-sec / potfile / manual, injected via
-//! [`crate::crack_sync::CrackBackend`]) → reward/pet events (§8.7).
+//! [`crate::crack_sync::CrackBackend`]) → targeting policy (skip-cracked,
+//! never-captured backoff, rotated-PSK reverify —
+//! [`crate::targeting`]) → reward/pet events (§8.7).
 //!
 //! Headless by construction (§9-M1 exit criterion): the clock, the radio
 //! driver, and the crack outcome are all injected, and every surface is a
@@ -34,6 +36,7 @@ use crate::prescan::{hop_schedule, prescan_gate, Blacklist, ChannelPolicy, GateD
 use crate::radio::{accept_capture, RadioDriver};
 use crate::rewards::XP_PER_CRACK;
 use crate::state_store::{store_at, EngineState, ENGINE_STATE_VERSION};
+use crate::targeting::{BackoffPolicy, ReverifyPolicy};
 
 /// Per-epoch bookkeeping returned to callers (demos, tests, future UI).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -43,6 +46,11 @@ pub struct CaptureEpochReport {
     pub rejected: usize,
     pub skipped_blacklisted: usize,
     pub skipped_captured: usize,
+    /// Never-captured backoff skips (§8.5): BSSes inside their retry
+    /// delay window — no lever spent until the window expires.
+    pub skipped_backoff: usize,
+    /// Cracked rows put back in flight for rotated-PSK reverify (§8.5).
+    pub reverify_started: usize,
     pub submitted: usize,
     pub cracked: usize,
     pub xp_delta: i32,
@@ -89,6 +97,11 @@ pub struct CaptureEngine {
     pub manifest: ManifestStore,
     /// Decaying pre-scan blacklist (§8.3), durable across restarts.
     pub blacklist: Blacklist,
+    /// Never-captured backoff (§8.5, wifi-sapper ADR-0061): strategic
+    /// patience over the tactical blacklist, durable across restarts.
+    pub backoff: BackoffPolicy,
+    /// Rotated-PSK reverify policy (§8.5, wifi-sapper ADR-0070/0072).
+    pub reverify: ReverifyPolicy,
     /// Dispatch bookkeeping (rate/cooldown) — per-run by design: cooldowns
     /// are tactical and short-lived, unlike manifest/blacklist records.
     dispatch_state: DispatchState,
@@ -114,6 +127,7 @@ impl CaptureEngine {
         let store = store_at(root);
         let manifest = store.load_manifests()?.unwrap_or_default();
         let blacklist = store.load_blacklist()?.unwrap_or_default();
+        let backoff = store.load_backoff()?.unwrap_or_default();
         let (xp, cracked_count) = match store.load_state()? {
             Some(s) => (s.xp, s.cracked_count),
             None => (0, 0),
@@ -121,6 +135,7 @@ impl CaptureEngine {
         Ok(Self {
             manifest,
             blacklist,
+            backoff,
             xp,
             cracked_count,
             ..Self::default()
@@ -154,23 +169,59 @@ impl CaptureEngine {
         bus.publish(EngineEvent::Scan { aps: bsses.len() });
 
         // 2. Pre-scan gating + lever work over the hop schedule (§8.3).
-        //    The gate — not this loop — owns skip-vs-lever decisions.
+        //    The gate — not this loop — owns skip-vs-lever decisions;
+        //    the §8.5 targeting policy layers skip-cracked, reverify,
+        //    and never-captured backoff on top of it.
         for channel in hop_schedule(&bsses, &cfg.channel_policy) {
             for bss in bsses.iter().filter(|b| b.channel == channel) {
-                // Skip-captured targeting (§8.5): verified material in
-                // flight (submitted) or cracked is never re-levered —
-                // across epochs and across restarts (the manifest is
-                // durable, so the policy survives too).
-                if let Some(entry) = self.manifest.get(&bss.bssid) {
-                    if matches!(
-                        entry.state,
-                        ManifestState::Submitted | ManifestState::Cracked
-                    ) {
-                        report.skipped_captured += 1;
-                        bus.publish(EngineEvent::SkippedAlreadyCaptured {
-                            bssid: bss.bssid.clone(),
-                        });
-                        continue;
+                // Skip-cracked targeting (§8.5): verified material in
+                // flight (submitted) is never re-levered — across epochs
+                // and across restarts (the manifest is durable, so the
+                // policy survives too). Cracked rows re-lever only when
+                // reverify is due (rotated-PSK detection); reverify rows
+                // are the re-capture pass itself.
+                let row = self.manifest.get(&bss.bssid).cloned();
+                if let Some(entry) = &row {
+                    let reverify_due =
+                        entry.state == ManifestState::Cracked && self.reverify.is_due(entry, now);
+                    match entry.state {
+                        ManifestState::Submitted => {
+                            report.skipped_captured += 1;
+                            bus.publish(EngineEvent::SkippedAlreadyCaptured {
+                                bssid: bss.bssid.clone(),
+                            });
+                            continue;
+                        }
+                        ManifestState::Cracked if reverify_due => {
+                            // Put the row back in flight and re-lever it
+                            // this epoch (§8.5 reverify). The stored PSK
+                            // rides the row as the rotation baseline.
+                            if self.manifest.begin_reverify(&bss.bssid, now).is_ok() {
+                                report.reverify_started += 1;
+                                bus.publish(EngineEvent::ReverifyStarted {
+                                    bssid: bss.bssid.clone(),
+                                });
+                            } else {
+                                // Fail closed: never re-lever on an
+                                // unrecorded reverify.
+                                report.skipped_captured += 1;
+                                bus.publish(EngineEvent::SkippedAlreadyCaptured {
+                                    bssid: bss.bssid.clone(),
+                                });
+                                continue;
+                            }
+                        }
+                        ManifestState::Cracked => {
+                            report.skipped_captured += 1;
+                            bus.publish(EngineEvent::SkippedAlreadyCaptured {
+                                bssid: bss.bssid.clone(),
+                            });
+                            continue;
+                        }
+                        // Captured (re-attempt path) and Reverify
+                        // (re-capture pass) both fall through to the
+                        // gate + lever work below.
+                        ManifestState::Captured | ManifestState::Reverify => {}
                     }
                 }
                 match prescan_gate(bss, &self.blacklist, now) {
@@ -181,6 +232,20 @@ impl CaptureEngine {
                         });
                     }
                     GateDecision::Capture { lever } => {
+                        // Never-captured backoff (§8.5) — second filter,
+                        // after the gate: a BSS the gate would capture
+                        // but that has resisted repeatedly waits out its
+                        // (growing, capped) retry window — strategic
+                        // patience over the tactical decaying blacklist.
+                        // Captured targets are exempt: the manifest owns
+                        // them.
+                        if row.is_none() && self.backoff.is_skipped(&bss.bssid, now) {
+                            report.skipped_backoff += 1;
+                            bus.publish(EngineEvent::SkippedBackoff {
+                                bssid: bss.bssid.clone(),
+                            });
+                            continue;
+                        }
                         bus.publish(EngineEvent::LeverSelected {
                             bssid: bss.bssid.clone(),
                             lever: lever.name(),
@@ -209,6 +274,18 @@ impl CaptureEngine {
                             None => {
                                 report.rejected += 1;
                                 self.blacklist.note_failure(&bss.bssid, now);
+                                // §8.5 targeting feedback: never-captured
+                                // BSSes grow their backoff window; a
+                                // failed reverify restores the crack with
+                                // its PSK intact — fail closed, one bad
+                                // capture never loses a known crack.
+                                match self.manifest.get(&bss.bssid) {
+                                    None => self.backoff.note_failure(&bss.bssid, now),
+                                    Some(e) if e.state == ManifestState::Reverify => {
+                                        let _ = self.manifest.reverify_restore(&bss.bssid, now);
+                                    }
+                                    Some(_) => {}
+                                }
                                 bus.publish(EngineEvent::CaptureRejected {
                                     bssid: bss.bssid.clone(),
                                 });
@@ -216,6 +293,7 @@ impl CaptureEngine {
                             Some(quality) => {
                                 report.verified += 1;
                                 self.blacklist.note_success(&bss.bssid);
+                                self.backoff.note_success(&bss.bssid);
                                 bus.publish(EngineEvent::CaptureVerified {
                                     bssid: bss.bssid.clone(),
                                     quality: quality_name(quality),
@@ -271,7 +349,15 @@ impl CaptureEngine {
                 backend: backend.to_string(),
             });
             if cracked && self.manifest.mark_cracked(&entry.bssid, now).is_ok() {
+                let mut rotated = false;
                 if let CrackOutcome::Cracked { psk: Some(psk), .. } = &outcome {
+                    // Rotation detection (§8.5 reverify): a reverify
+                    // crack whose PSK differs from the stored baseline
+                    // rotated the key. The event never carries the PSK
+                    // itself — the manifest stores it and the audit path
+                    // redacts it (secrets hygiene, §8.6).
+                    let baseline = self.manifest.get(&entry.bssid).and_then(|e| e.psk.clone());
+                    rotated = baseline.as_deref().is_some_and(|old| old != psk);
                     let _ = self.manifest.set_psk(&entry.bssid, psk);
                 }
                 report.cracked += 1;
@@ -291,6 +377,11 @@ impl CaptureEngine {
                     amount: XP_PER_CRACK,
                     reason: format!("handshake cracked: {ssid}"),
                 });
+                if rotated {
+                    bus.publish(EngineEvent::PskRotated {
+                        bssid: entry.bssid.clone(),
+                    });
+                }
             }
         }
 
@@ -359,6 +450,7 @@ impl CaptureEngine {
         let store = store_at(root);
         store.save_manifests(&self.manifest)?;
         store.save_blacklist(&self.blacklist)?;
+        store.save_backoff(&self.backoff)?;
         let mut arm_names: Vec<String> = arms.armed.iter().cloned().collect();
         arm_names.sort();
         let state = EngineState {
@@ -381,7 +473,7 @@ impl CaptureEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::crack_sync::ClosureBackend;
+    use crate::crack_sync::{ClosureBackend, CrackSyncPipeline, ManualBackend};
     use crate::sim::{demo_aps, demo_arms, FakeAp, FakeRadioDriver, DEMO_NOW_EPOCH_S};
     use crate::state_store::StateStore;
 
@@ -693,40 +785,309 @@ mod tests {
         let r1 = step(&mut engine, &mut driver, &mut bus, T0);
         assert_eq!(r1.rejected, 1, "ghost's unusable evidence is rejected");
         assert_eq!(engine.blacklist.effective_weight(&ghost.bssid, T0), 1);
+        // §8.5 layering: the first rejection opens a 900 s backoff
+        // window — retries are paced strategically, not just by the
+        // tactical blacklist decay.
         let r2 = step(&mut engine, &mut driver, &mut bus, T0 + 300);
-        assert_eq!(r2.rejected, 1);
-        assert!(engine.blacklist.is_skipped(&ghost.bssid, T0 + 300), "hot");
-        let r3 = step(&mut engine, &mut driver, &mut bus, T0 + 400);
-        assert_eq!(r3.skipped_blacklisted, 1, "hot BSS skipped, fail closed");
-        assert_eq!(r3.rejected, 0, "no lever spent on a hot target");
+        assert_eq!(r2.skipped_backoff, 1, "backoff window holds the ghost");
+        assert_eq!(r2.rejected, 0, "no lever spent while cooling");
+        // At backoff expiry the strike lands again (#2) and the BSS goes
+        // hot on the blacklist (threshold 2).
+        let r3 = step(&mut engine, &mut driver, &mut bus, T0 + 900);
+        assert_eq!(r3.rejected, 1, "strike #2 lands when backoff expires");
+        assert!(engine.blacklist.is_skipped(&ghost.bssid, T0 + 900), "hot");
+        let r4 = step(&mut engine, &mut driver, &mut bus, T0 + 1_000);
+        assert_eq!(r4.skipped_blacklisted, 1, "hot BSS skipped, fail closed");
+        assert_eq!(r4.rejected, 0, "no lever spent on a hot target");
         drop(engine);
 
         // Boot 2: strikes reload from disk — no amnesia after a reboot.
         let mut engine2 = CaptureEngine::load(&root).expect("resume");
         assert_eq!(
-            engine2.blacklist.effective_weight(&ghost.bssid, T0 + 400),
+            engine2.blacklist.effective_weight(&ghost.bssid, T0 + 1_000),
             2,
             "strikes persist across restart"
         );
-        assert!(engine2.blacklist.is_skipped(&ghost.bssid, T0 + 400));
+        assert!(engine2.blacklist.is_skipped(&ghost.bssid, T0 + 1_000));
 
-        // One decay tick (900 s) after the last strike re-admits the
-        // ghost — and the live loop tries it again.
-        assert!(!engine2.blacklist.is_skipped(&ghost.bssid, T0 + 400 + 900));
-        let mut driver2 = FakeRadioDriver::with_dead_bssids(aps.clone(), dead);
+        // Blacklist decay cools the ghost one tick after the last strike
+        // (T0+900 → past T0+1800), but the §8.5 backoff window (1800 s
+        // from strike #2, grown by the failure streak) still holds it:
+        // strategic patience outranks tactical decay, and the skip event
+        // names the layer that is holding.
+        assert!(!engine2.blacklist.is_skipped(&ghost.bssid, T0 + 1_900));
+        let mut driver2 = FakeRadioDriver::with_dead_bssids(aps.clone(), dead.clone());
         let mut bus2 = EventBus::new();
-        let r4 = step(&mut engine2, &mut driver2, &mut bus2, T0 + 400 + 900);
-        assert_eq!(r4.skipped_blacklisted, 0, "decay re-admits");
-        assert_eq!(r4.rejected, 1, "re-admitted target is tried again");
+        let r5 = step(&mut engine2, &mut driver2, &mut bus2, T0 + 1_900);
+        assert_eq!(r5.skipped_blacklisted, 0, "blacklist decayed");
+        assert_eq!(r5.skipped_backoff, 1, "backoff window still holds it");
+        assert_eq!(r5.rejected, 0, "no lever spent while cooling");
+        // Once the backoff window expires (strike #2 + 1800 s), the
+        // target is tried again — and the fresh strike persists.
+        let r6 = step(&mut engine2, &mut driver2, &mut bus2, T0 + 2_800);
+        assert_eq!(r6.rejected, 1, "backoff expiry re-admits");
         // And the fresh strike persisted too (2 carried + 1 new).
         let reloaded = CaptureEngine::load(&root).expect("reload");
         assert_eq!(
             reloaded
                 .blacklist
-                .effective_weight(&ghost.bssid, T0 + 400 + 900),
+                .effective_weight(&ghost.bssid, T0 + 2_800),
             3,
             "strike from the post-restart epoch persists"
         );
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// §8.5 targeting seam contract (verification policy §7): a
+    /// never-captured BSS that keeps resisting capture enters a growing,
+    /// capped backoff window — levers are skipped inside the window
+    /// (nothing wasted), re-tried when it expires, and the delay doubles
+    /// per failure. Verified captures clear the record.
+    #[test]
+    fn backoff_paces_never_captured_targets() {
+        let catalog = Catalog::load_generated().expect("generated catalog");
+        let aps = demo_aps();
+        let ghost = "02:aa:bb:00:00:03"; // lab-empty: dead evidence → rejected
+        let cfg = CaptureConfig::default();
+        let mut driver = FakeRadioDriver::with_dead_bssids(aps.clone(), vec![ghost.into()]);
+        let mut oracle = ClosureBackend(|_: &str| false);
+        let mut engine = CaptureEngine::new();
+        let mut bus = EventBus::new();
+
+        let epoch = |engine: &mut CaptureEngine,
+                     driver: &mut FakeRadioDriver,
+                     oracle: &mut dyn CrackBackend,
+                     bus: &mut EventBus,
+                     now: u64| {
+            engine
+                .epoch(
+                    &catalog,
+                    &demo_arms(),
+                    &ScopePolicy::default(),
+                    &RetryPolicy::default(),
+                    &cfg,
+                    now,
+                    driver,
+                    oracle,
+                    bus,
+                )
+                .expect("epoch ok")
+        };
+
+        // Epoch 1: the ghost resists capture — the backoff record lands.
+        let r1 = epoch(&mut engine, &mut driver, &mut oracle, &mut bus, T0);
+        assert_eq!(r1.rejected, 1);
+        assert_eq!(engine.backoff.failures(ghost), 1);
+        assert_eq!(engine.backoff.delay_s(ghost), 900);
+        assert_eq!(r1.verified, 2, "the other two demo APs captured fine");
+
+        // Epoch 2 (+300 s): inside the window — no lever is spent.
+        let r2 = epoch(&mut engine, &mut driver, &mut oracle, &mut bus, T0 + 300);
+        assert_eq!(r2.skipped_backoff, 1);
+        assert_eq!(r2.rejected, 0, "no lever spent inside the window");
+        assert!(bus
+            .events()
+            .iter()
+            .any(|e| matches!(e, EngineEvent::SkippedBackoff { bssid } if bssid == ghost)));
+
+        // Epoch 3 (+900 s): window expired — retried, and failure #2
+        // doubles the delay (strategic patience grows).
+        let r3 = epoch(&mut engine, &mut driver, &mut oracle, &mut bus, T0 + 900);
+        assert_eq!(r3.skipped_backoff, 0);
+        assert_eq!(r3.rejected, 1);
+        assert_eq!(engine.backoff.failures(ghost), 2);
+        assert_eq!(engine.backoff.delay_s(ghost), 1_800, "delays double");
+
+        // A verified capture clears the record (mesh-home captured in
+        // epoch 1 and never entered backoff).
+        assert_eq!(engine.backoff.failures("02:aa:bb:00:00:01"), 0);
+    }
+
+    /// §8.5 reverify seam contract: a cracked target whose interval
+    /// elapsed is re-levered ([`EngineEvent::ReverifyStarted`]) and
+    /// re-enters the crack pipeline; a same-PSK re-crack is a
+    /// confirmation (no rotation event), a different-PSK re-crack fires
+    /// [`EngineEvent::PskRotated`] and replaces the stored key. Every
+    /// confirmed crack books exactly once.
+    #[test]
+    fn reverify_detects_rotation_and_reconfirms() {
+        let catalog = Catalog::load_generated().expect("generated catalog");
+        let aps = demo_aps();
+        let mesh = "02:aa:bb:00:00:01";
+        let cfg = CaptureConfig::default();
+        let mut driver = FakeRadioDriver::new(aps.clone());
+        let mut engine = CaptureEngine::new();
+        let mut bus = EventBus::new();
+        let interval = crate::targeting::DEFAULT_REVERIFY_INTERVAL_S;
+
+        // The manual backend answers by BSSID; the test swaps PSKs
+        // between epochs by rebuilding the pipeline (engine state is
+        // durable — the backend is a per-epoch input).
+        let pipeline_with = |psk: &str| {
+            CrackSyncPipeline::new(vec![Box::new(
+                ManualBackend::from_text(&format!(r#"{{"bssid":"{mesh}","psk":"{psk}"}}"#))
+                    .expect("manual import"),
+            )])
+        };
+        let epoch = |engine: &mut CaptureEngine,
+                     driver: &mut FakeRadioDriver,
+                     oracle: &mut CrackSyncPipeline,
+                     bus: &mut EventBus,
+                     now: u64| {
+            engine
+                .epoch(
+                    &catalog,
+                    &demo_arms(),
+                    &ScopePolicy::default(),
+                    &RetryPolicy::default(),
+                    &cfg,
+                    now,
+                    driver,
+                    oracle,
+                    bus,
+                )
+                .expect("epoch ok")
+        };
+
+        // Epoch 1: capture → submit → crack with "pw-old".
+        let mut p1 = pipeline_with("pw-old");
+        let r1 = epoch(&mut engine, &mut driver, &mut p1, &mut bus, T0);
+        assert_eq!(r1.cracked, 1);
+        assert_eq!(
+            engine.manifest.get(mesh).expect("mesh").psk.as_deref(),
+            Some("pw-old")
+        );
+        assert_eq!(engine.xp, XP_PER_CRACK);
+
+        // Epoch 2 (interval elapsed, PSK unchanged): reverify →
+        // re-capture → re-crack with the same PSK — a confirmation, not
+        // a rotation.
+        let mut p2 = pipeline_with("pw-old");
+        let r2 = epoch(&mut engine, &mut driver, &mut p2, &mut bus, T0 + interval);
+        assert_eq!(r2.reverify_started, 1);
+        assert_eq!(r2.cracked, 1, "re-confirmation is still a confirmed crack");
+        assert_eq!(engine.xp, 2 * XP_PER_CRACK);
+        assert!(
+            !bus.events()
+                .iter()
+                .any(|e| matches!(e, EngineEvent::PskRotated { .. })),
+            "same PSK is not a rotation"
+        );
+
+        // Epoch 3 (interval elapsed again, PSK rotated): PskRotated
+        // fires and the stored key is replaced.
+        let mut p3 = pipeline_with("pw-new");
+        let r3 = epoch(
+            &mut engine,
+            &mut driver,
+            &mut p3,
+            &mut bus,
+            T0 + 2 * interval,
+        );
+        assert_eq!(r3.reverify_started, 1);
+        assert_eq!(r3.cracked, 1);
+        assert!(bus
+            .events()
+            .iter()
+            .any(|e| matches!(e, EngineEvent::PskRotated { bssid } if bssid == mesh)));
+        assert_eq!(
+            engine.manifest.get(mesh).expect("mesh").psk.as_deref(),
+            Some("pw-new"),
+            "the rotated key replaces the stored one"
+        );
+        assert_eq!(engine.xp, 3 * XP_PER_CRACK);
+    }
+
+    /// §8.5 fail-closed reverify: a reverify whose fresh capture fails
+    /// verification restores the row to Cracked with its PSK intact — a
+    /// known crack is never lost to one bad capture, and the target does
+    /// not reverify again until the next interval.
+    #[test]
+    fn failed_reverify_restores_crack_fail_closed() {
+        let catalog = Catalog::load_generated().expect("generated catalog");
+        let aps = demo_aps();
+        let mesh = "02:aa:bb:00:00:01";
+        let cfg = CaptureConfig::default();
+        let mut engine = CaptureEngine::new();
+        let mut bus = EventBus::new();
+        let interval = crate::targeting::DEFAULT_REVERIFY_INTERVAL_S;
+
+        let pipeline_with = |psk: &str| {
+            CrackSyncPipeline::new(vec![Box::new(
+                ManualBackend::from_text(&format!(r#"{{"bssid":"{mesh}","psk":"{psk}"}}"#))
+                    .expect("manual import"),
+            )])
+        };
+
+        // Epoch 1: crack mesh with "pw-old" (healthy driver).
+        let mut driver = FakeRadioDriver::new(aps.clone());
+        let mut p1 = pipeline_with("pw-old");
+        let r1 = engine
+            .epoch(
+                &catalog,
+                &demo_arms(),
+                &ScopePolicy::default(),
+                &RetryPolicy::default(),
+                &cfg,
+                T0,
+                &mut driver,
+                &mut p1,
+                &mut bus,
+            )
+            .expect("epoch 1");
+        assert_eq!(r1.cracked, 1);
+
+        // Epoch 2 (interval elapsed): the ghost driver kills mesh —
+        // reverify starts, the re-capture is rejected, the row restores.
+        let mut dead = FakeRadioDriver::with_dead_bssids(aps.clone(), vec![mesh.into()]);
+        let mut p2 = pipeline_with("pw-old"); // never consulted: rejected pre-submit
+        let r2 = engine
+            .epoch(
+                &catalog,
+                &demo_arms(),
+                &ScopePolicy::default(),
+                &RetryPolicy::default(),
+                &cfg,
+                T0 + interval,
+                &mut dead,
+                &mut p2,
+                &mut bus,
+            )
+            .expect("epoch 2");
+        assert_eq!(r2.reverify_started, 1);
+        assert_eq!(r2.rejected, 1);
+        assert_eq!(r2.cracked, 0);
+        assert!(bus
+            .events()
+            .iter()
+            .any(|e| matches!(e, EngineEvent::ReverifyStarted { .. })));
+        let row = engine.manifest.get(mesh).expect("mesh");
+        assert_eq!(row.state, ManifestState::Cracked, "restored, fail closed");
+        assert_eq!(row.psk.as_deref(), Some("pw-old"), "PSK intact");
+        assert_eq!(engine.xp, XP_PER_CRACK, "no XP for a failed reverify");
+
+        // Epoch 3 (+100 s): restored and not due — skipped, no lever.
+        let mut driver2 = FakeRadioDriver::new(aps.clone());
+        let mut p3 = pipeline_with("pw-new");
+        let r3 = engine
+            .epoch(
+                &catalog,
+                &demo_arms(),
+                &ScopePolicy::default(),
+                &RetryPolicy::default(),
+                &cfg,
+                T0 + interval + 100,
+                &mut driver2,
+                &mut p3,
+                &mut bus,
+            )
+            .expect("epoch 3");
+        assert_eq!(r3.reverify_started, 0, "not due again yet");
+        assert_eq!(r3.verified, 0);
+        assert_eq!(r3.skipped_captured, 3, "mesh restored + others in flight");
+        assert_eq!(
+            engine.manifest.get(mesh).expect("mesh").state,
+            ManifestState::Cracked
+        );
     }
 }

@@ -42,6 +42,13 @@ pub enum ManifestState {
     Captured,
     Submitted,
     Cracked,
+    /// A cracked row back in flight for re-capture (§8.5 reverify,
+    /// wifi-sapper rotated-PSK pattern): the stored PSK stays on the row
+    /// as the rotation baseline until a fresh crack replaces it. Unlike
+    /// [`ManifestState::Submitted`] (crack-sync's queue), reverify rows
+    /// are re-levered by the capture loop — skip-captured never hides
+    /// them. Additive variant: pre-M2 JSONL lines stay loadable.
+    Reverify,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -186,6 +193,9 @@ impl ManifestStore {
             (ManifestState::Captured, ManifestState::Submitted)
                 | (ManifestState::Submitted, ManifestState::Cracked)
                 | (ManifestState::Captured, ManifestState::Cracked)
+                // Reverify rows re-enter the crack pipeline after a fresh
+                // capture (§8.5): Reverify -> Submitted -> Cracked.
+                | (ManifestState::Reverify, ManifestState::Submitted)
         );
         if !ok {
             return Err(format!(
@@ -222,6 +232,53 @@ impl ManifestStore {
             ));
         }
         entry.psk = Some(psk.to_string());
+        Ok(())
+    }
+
+    /// Reverify (§8.5, wifi-sapper rotated-PSK pattern): a cracked row
+    /// goes back in flight so a fresh capture can be re-cracked — the
+    /// returned PSK is the stored baseline for rotation detection. Only
+    /// Cracked rows reverify; the PSK stays on the row until a new crack
+    /// replaces it.
+    pub fn begin_reverify(
+        &mut self,
+        bssid: &str,
+        now_epoch_s: u64,
+    ) -> Result<Option<String>, String> {
+        let entry = self
+            .entries
+            .iter_mut()
+            .find(|e| e.bssid == bssid)
+            .ok_or_else(|| format!("unknown bssid {bssid}"))?;
+        if entry.state != ManifestState::Cracked {
+            return Err(format!(
+                "reverify requires a cracked row, {bssid} is {:?}",
+                entry.state
+            ));
+        }
+        let old_psk = entry.psk.clone();
+        entry.state = ManifestState::Reverify;
+        entry.updated_epoch_s = now_epoch_s;
+        Ok(old_psk)
+    }
+
+    /// A reverify whose fresh capture failed verification: restore the
+    /// row to Cracked with its stored PSK intact — fail closed, a known
+    /// crack is never lost to one bad capture (§8.5).
+    pub fn reverify_restore(&mut self, bssid: &str, now_epoch_s: u64) -> Result<(), String> {
+        let entry = self
+            .entries
+            .iter_mut()
+            .find(|e| e.bssid == bssid)
+            .ok_or_else(|| format!("unknown bssid {bssid}"))?;
+        if entry.state != ManifestState::Reverify {
+            return Err(format!(
+                "restore requires a reverify row, {bssid} is {:?}",
+                entry.state
+            ));
+        }
+        entry.state = ManifestState::Cracked;
+        entry.updated_epoch_s = now_epoch_s;
         Ok(())
     }
 
@@ -424,6 +481,55 @@ mod tests {
         let legacy = "{\"bssid\":\"02:00:00:00:00:09\",\"ssid\":\"old\",\"channel\":1,\"pmf\":false,\"quality\":\"eapol\",\"state\":\"cracked\",\"first_seen_epoch_s\":1,\"updated_epoch_s\":2}\n";
         let loaded = ManifestStore::from_jsonl(legacy).expect("legacy line loads");
         assert_eq!(loaded.get("02:00:00:00:00:09").unwrap().psk, None);
+    }
+
+    /// §8.5 reverify transitions: a Cracked row goes back in flight
+    /// (returning the stored PSK baseline), a new crack replaces the PSK
+    /// (the rotation path), and a failed reverify restores the crack with
+    /// its PSK intact — fail closed, never lose a known crack.
+    #[test]
+    fn reverify_roundtrip_keeps_crack_fail_closed() {
+        let mut s = ManifestStore::new();
+        s.record_capture(B1, "home", 6, false, CaptureQuality::Eapol, 100);
+        s.mark_submitted(B1, 200).expect("captured -> submitted");
+        s.mark_cracked(B1, 300).expect("submitted -> cracked");
+        s.set_psk(B1, "old-pw").expect("psk on cracked row");
+        // Only cracked rows reverify.
+        let mut s2 = ManifestStore::new();
+        s2.record_capture(B1, "home", 6, false, CaptureQuality::Eapol, 100);
+        assert!(s2.begin_reverify(B1, 400).is_err());
+        // Reverify: the row goes to the Reverify state, baseline PSK returned.
+        assert_eq!(
+            s.begin_reverify(B1, 400)
+                .expect("cracked -> reverify")
+                .as_deref(),
+            Some("old-pw")
+        );
+        assert_eq!(s.get(B1).unwrap().state, ManifestState::Reverify);
+        assert_eq!(
+            s.get(B1).unwrap().psk.as_deref(),
+            Some("old-pw"),
+            "baseline rides the row until a new crack replaces it"
+        );
+        // The rotation path: re-capture re-enters the pipeline
+        // (Reverify -> Submitted -> Cracked) and a new crack replaces the
+        // stored PSK.
+        s.mark_submitted(B1, 450).expect("reverify -> submitted");
+        assert!(s.mark_cracked(B1, 500).is_ok());
+        s.set_psk(B1, "new-pw").expect("psk on cracked row");
+        assert_eq!(s.get(B1).unwrap().psk.as_deref(), Some("new-pw"));
+        // Failed reverify: restore the crack, PSK intact.
+        let mut s3 = ManifestStore::new();
+        s3.record_capture(B1, "home", 6, false, CaptureQuality::Eapol, 100);
+        s3.mark_submitted(B1, 200).expect("captured -> submitted");
+        s3.mark_cracked(B1, 300).expect("submitted -> cracked");
+        s3.set_psk(B1, "old-pw").expect("psk");
+        s3.begin_reverify(B1, 400).expect("reverify");
+        s3.reverify_restore(B1, 450).expect("restore");
+        assert_eq!(s3.get(B1).unwrap().state, ManifestState::Cracked);
+        assert_eq!(s3.get(B1).unwrap().psk.as_deref(), Some("old-pw"));
+        // Restore only applies to reverify rows.
+        assert!(s3.reverify_restore(B1, 500).is_err());
     }
 
     /// §8.8 durable-manifest contract: states + grading survive the

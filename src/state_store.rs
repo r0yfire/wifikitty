@@ -173,6 +173,38 @@ impl StateStore {
             .map(Some)
     }
 
+    /// §8.8 `state/backoff.json`: the never-captured backoff record
+    /// (§8.5) persists across restarts — a reboot never re-spams a
+    /// cooled target (same durability contract as the blacklist).
+    pub fn backoff_path(&self) -> PathBuf {
+        self.root.join("state").join("backoff.json")
+    }
+
+    /// Persist the backoff policy under the §8.8 root.
+    pub fn save_backoff(&self, backoff: &crate::targeting::BackoffPolicy) -> Result<(), String> {
+        let path = self.backoff_path();
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("state dir: {e}"))?;
+        }
+        let json =
+            serde_json::to_string_pretty(backoff).map_err(|e| format!("backoff serialize: {e}"))?;
+        std::fs::write(&path, json + "\n").map_err(|e| format!("backoff write: {e}"))
+    }
+
+    /// Load the backoff policy. `Ok(None)` = first boot (no file → empty
+    /// policy); `Err` = corrupt JSON — fail closed rather than run with
+    /// guessed failure history.
+    pub fn load_backoff(&self) -> Result<Option<crate::targeting::BackoffPolicy>, String> {
+        let path = self.backoff_path();
+        if !path.exists() {
+            return Ok(None);
+        }
+        let raw = std::fs::read_to_string(&path).map_err(|e| format!("backoff read: {e}"))?;
+        serde_json::from_str(&raw)
+            .map_err(|e| format!("backoff parse: {e}"))
+            .map(Some)
+    }
+
     /// Persist the versioned engine state (§8.8 `state/`).
     pub fn save_state(&self, state: &EngineState) -> Result<(), String> {
         let path = self.state_path();
