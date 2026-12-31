@@ -49,7 +49,10 @@ the current work program, since M1's radio work needs the deferred Pi.
   Ragnar pattern) instead of ad-hoc threading.
 - **Learning loop**: crack outcomes feed L1 bandit correction + L2 gene
   crystallization + pet XP (ADR-0004/0005) — the gap *all 14 references*
-  (Bjorn included) leave open. Post-join attacking is the highest-XP tier.
+  (Bjorn included) leave open. Capture-side corrections + gene
+  crystallization implemented and contract-tested end-to-end (5f350b7);
+  service-credential corrections follow the M3 connectors. Post-join
+  attacking is the highest-XP tier.
 - **Typed manifests + loot taxonomy** instead of loose CSVs; secrets
   hygiene and redaction as first-class rules (§8.6).
 - **Clean-room licensing** (MIT core, ADR-0008) — parity without copying.
