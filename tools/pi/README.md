@@ -55,7 +55,24 @@ raw-`dd` fallback); `post_flash.sh` is the gentler boot-partition preparer
 | `WFK_PI_HOST_SVC` | `Raspberry Pi USB Gadget` | macOS network service for the gadget interface |
 | `WFK_PI_HOST_IP` | `10.0.0.1` | Host-side address for the gadget link |
 | `WFK_PI_HOST_MASK` | `255.255.255.0` | Netmask for the gadget link |
+| `WFK_PI_MAC` | `02:00:00:00:00:02` | Pinned gadget MAC used for arp discovery |
 | `WFK_PI_SSH_KEY` | `~/.ssh/id_wifikitty_pi` | SSH identity |
+
+## Link modes
+
+Two ways to run the gadget link — both keep the device discoverable by
+its **pinned MAC** (`pi_discovery.zsh`; `device_check.sh` resolves
+either mode automatically, `WFK_PI_HOST` forces an address):
+
+- **direct** (default): Pi static `10.0.0.2/24`, host `10.0.0.1/24`
+  (`set_host_ip.sh`). Deterministic; no internet on the Pi.
+- **sharing**: macOS *Internet Sharing* — System Settings → General →
+  Sharing → Internet Sharing: share **WiFi** to the **Raspberry Pi USB
+  Gadget** interface, then `zsh tools/pi/set_link_mode.sh sharing`
+  switches the Pi profile to DHCP (the Pi then gets address + NAT + DNS
+  from the Mac — `apt` works). `set_link_mode.sh direct` switches back.
+  Enable sharing in the GUI **before** running the switch (DHCP needs a
+  server).
 
 ## Status (2026-12-31)
 

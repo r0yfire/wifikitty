@@ -45,3 +45,16 @@
 - **Pending (pi-final-acceptance):** device-side bindings (real monitor
   driver I/O, STA/portal, ARP, service connector, exfil, e-ink HAT, TLS
   transport — §11 item 3) and the real-hardware §9-M1/M3/M4 exit demos.
+
+### Acceptance rig decisions (owner, 2026-12-31)
+
+- Device internet via **macOS Internet Sharing over the gadget link**
+  (`tools/pi/set_link_mode.sh sharing`, DHCP) — no STA credentials
+  needed for tooling; real target networks come later (owner).
+- **No battery/UPS HAT**: M3's battery-aware retry runs on the injected
+  `PowerState` seam (recorded as a demo limitation for the RC).
+- **No USB monitor adapter**: monitor/managed phases time-slice the
+  single onboard brcmfmac radio (`main.capture_iface` unset).
+- **E-ink HAT connected to the GPIO header** 2026-12-31 (model TBD —
+  HAT-eeprom check pending a clean boot); `dtparam=spi=on` +
+  `dtparam=i2c_arm=on` enabled in config.txt.

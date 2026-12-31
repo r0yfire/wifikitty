@@ -1,12 +1,13 @@
 #!/bin/zsh
-# On-device compatibility check: wait for the Zero W to appear at
-# WFK_PI_HOST (default 10.0.0.2 over the usb0 gadget link), verify the
-# OS/kernel/python baseline, then ship the staged ARMv6 release binary and
-# run `validate` + `sim` on real hardware.
+# On-device compatibility check: wait for the Zero W over the usb0 gadget
+# link (address resolved WFK_PI_HOST → pinned-MAC arp lookup → 10.0.0.2;
+# see pi_discovery.zsh — works in both direct-static and Internet-Sharing
+# link modes), verify the OS/kernel/python baseline, then ship the staged
+# ARMv6 release binary and run `validate` + `sim` on real hardware.
 set -u
 SCRIPT_DIR=${0:A:h}
 W=$(cd "$SCRIPT_DIR/../.." && pwd)
-HOST=${WFK_PI_HOST:-10.0.0.2}
+source "$SCRIPT_DIR/pi_discovery.zsh"
 KEY=${WFK_PI_SSH_KEY:-$HOME/.ssh/id_wifikitty_pi}
 # zsh does NOT word-split unquoted variables (bash would): a prebuilt
 # command string (SSH="ssh … pi@$HOST") would exec as one giant command
@@ -16,9 +17,14 @@ KEY=${WFK_PI_SSH_KEY:-$HOME/.ssh/id_wifikitty_pi}
 # correctly and fails fast instead of prompting.
 sshpi() { ssh -o ConnectTimeout=5 -o BatchMode=yes -o StrictHostKeyChecking=accept-new -i "$KEY" "pi@$HOST" "$@"; }
 
-echo "== waiting for pi@$HOST (up to 5 min)…"
+HOST=""
+FOUND=""
+echo "== waiting for pi (up to 5 min; candidates: WFK_PI_HOST → pinned-MAC arp → 10.0.0.2)…"
 for i in $(seq 1 60); do
-  if sshpi true 2>/dev/null; then echo "pi reachable after ~$((i*5))s"; break; fi
+  for HOST in $(pi_candidates); do
+    if sshpi true 2>/dev/null; then echo "pi reachable at $HOST after ~$((i*5))s"; FOUND=$HOST; break; fi
+  done
+  [ -n "$FOUND" ] && break
   sleep 5
   [ $i -eq 60 ] && { echo "ERROR: pi not reachable"; exit 1; }
 done
