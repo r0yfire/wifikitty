@@ -1,8 +1,11 @@
-//! wifikitty CLI — M0 skeleton + M1 capture engine + M3-first engine demo.
+//! wifikitty CLI — M0 skeleton + M1 capture engine + M2 reward loop + M3-first engine demo.
 //!
 //! `wifikitty sim`      run the hardware-free scripted hunt (JSONL events)
 //! `wifikitty capture`  run the M1 headless capture engine across epochs,
 //!                      with a simulated reboot resumed from disk (§9-M1)
+//! `wifikitty reward`   run the M2 reward loop end-to-end: capture →
+//!                      submit → crack (local fake backend) → reward →
+//!                      measurable strategy shift; pet XP self-checked (§9-M2)
 //! `wifikitty engine`   run the orchestrator loop over the fake network
 //! `wifikitty validate` load + validate the generated action catalog
 //! `wifikitty help`     usage
@@ -12,7 +15,7 @@ use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 use wifikitty::capture_engine::{CaptureConfig, CaptureEngine};
 use wifikitty::catalog::Catalog;
-use wifikitty::crack_sync::ClosureBackend;
+use wifikitty::crack_sync::{ClosureBackend, CrackSyncPipeline, ManualBackend};
 use wifikitty::dispatch::{RetryPolicy, ScopePolicy};
 use wifikitty::engine::{demo_oracle, EngineConfig, Orchestrator, DEFAULT_SCAN_INTERVAL_S};
 use wifikitty::event_bus::{EngineEvent, EventBus};
@@ -383,15 +386,155 @@ fn cmd_capture() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// §9-M2 exit demo: the reward loop end-to-end on the host — capture →
+/// submit → crack (local fake backend) → reward events → pet ledger +
+/// learning corrections, with a measurable strategy shift across epochs.
+/// The ledger rides the event spine as a pure observer (§8.1) and is
+/// self-checked against the engine's books at every epoch boundary.
+fn cmd_reward() -> ExitCode {
+    let fail = |msg: String| -> ExitCode {
+        eprintln!("reward loop failed: {msg}");
+        ExitCode::FAILURE
+    };
+    let catalog = match Catalog::load_generated() {
+        Ok(c) => c,
+        Err(e) => return fail(format!("catalog invalid: {e}")),
+    };
+    let mesh = "02:aa:bb:00:00:01";
+    let cafe = "02:aa:bb:00:00:02";
+    let cfg = CaptureConfig::default();
+    let mut engine = CaptureEngine::new();
+    let mut bus = EventBus::new();
+    let ledger = Arc::new(Mutex::new(RewardLedger::default()));
+    // The injected clock rides along so ledger timestamps are honest
+    // (§8.7: kill-feed entries carry their epoch).
+    let t0 = sim::DEMO_NOW_EPOCH_S;
+    let clock = Arc::new(Mutex::new(t0));
+    {
+        let sink = ledger.clone();
+        let clk = clock.clone();
+        bus.subscribe(move |event: &EngineEvent| {
+            let now = *clk.lock().expect("clock");
+            sink.lock().expect("ledger").consume(event, now);
+        });
+    }
+    // Local fake crack source: a manual import that knows mesh-home.
+    let pipeline = |psk: &str| {
+        CrackSyncPipeline::new(vec![Box::new(
+            ManualBackend::from_text(&format!(r#"{{"bssid":"{mesh}","psk":"{psk}"}}"#))
+                .expect("manual import"),
+        )])
+    };
+    let interval = wifikitty::targeting::DEFAULT_REVERIFY_INTERVAL_S;
+
+    // Epoch 1: capture → submit → crack mesh; the cafe material goes
+    // conclusive-negative (unknown to the backend, fail closed).
+    let mut driver = FakeRadioDriver::new(sim::demo_aps());
+    let mut p1 = pipeline("pw-demo");
+    *clock.lock().expect("clock") = t0;
+    let r1 = match engine.epoch(
+        &catalog,
+        &sim::demo_arms(),
+        &ScopePolicy::default(),
+        &RetryPolicy::default(),
+        &cfg,
+        t0,
+        &mut driver,
+        &mut p1,
+        &mut bus,
+    ) {
+        Ok(r) => r,
+        Err(e) => return fail(format!("epoch 1: {e}")),
+    };
+    if (r1.verified, r1.submitted, r1.cracked) != (3, 3, 1) {
+        return fail(format!("epoch 1 wrong: {r1:?}"));
+    }
+    // Epoch 2 (reverify due): the re-crack confirms — same PSK, no
+    // rotation; XP accrues again (bounded by the reverify interval).
+    let mut p2 = pipeline("pw-demo");
+    *clock.lock().expect("clock") = t0 + interval;
+    let r2 = match engine.epoch(
+        &catalog,
+        &sim::demo_arms(),
+        &ScopePolicy::default(),
+        &RetryPolicy::default(),
+        &cfg,
+        t0 + interval,
+        &mut driver,
+        &mut p2,
+        &mut bus,
+    ) {
+        Ok(r) => r,
+        Err(e) => return fail(format!("epoch 2: {e}")),
+    };
+    if (r2.reverify_started, r2.cracked) != (1, 1) {
+        return fail(format!("epoch 2 wrong: {r2:?}"));
+    }
+
+    // Self-checks: the pet ledger must agree with the engine's books,
+    // and the learning corrections must have shifted the strategy rank.
+    let ledger = ledger.lock().expect("ledger");
+    if ledger.xp != engine.xp || engine.xp != 2 * XP_PER_CRACK {
+        return fail(format!(
+            "pet XP out of sync (ledger {} vs engine {})",
+            ledger.xp, engine.xp
+        ));
+    }
+    if ledger.composite_delta != engine.xp || ledger.cracks != engine.cracked_count as u32 {
+        return fail("composite/crack stream out of sync".into());
+    }
+    if ledger.kill_feed.len() != engine.cracked_count {
+        return fail("kill-feed out of sync".into());
+    }
+    // The pet's themed book (loki pattern, §8.7) — printed for the exit
+    // demo; timestamps included.
+    for entry in &ledger.kill_feed {
+        println!(
+            "kill-feed: [{}s] +{} {}",
+            entry.epoch_s - t0,
+            entry.amount,
+            entry.reason
+        );
+    }
+    let producer = match engine.bandit.producer(mesh) {
+        Some(p) => p.to_string(),
+        None => return fail("no producing-strategy provenance".into()),
+    };
+    let conf = match engine.genes.get(&producer) {
+        Some(g) => g.confidence,
+        None => return fail("no crystallized gene".into()),
+    };
+    // Measurable strategy shift: the crack-validated target ranks first,
+    // the never-cracked cafe material decayed, and the gene's
+    // crack-validated confidence rose across epochs.
+    if engine.bandit.rank().first().map(|r| r.0.as_str()) != Some(mesh) {
+        return fail("strategy ranking did not shift".into());
+    }
+    if engine.bandit.target(cafe).map(|c| c.successes) != Some(0) {
+        return fail("never-cracked material did not decay".into());
+    }
+    let expected_conf =
+        wifikitty::genes::GENE_BIRTH_CONFIDENCE + wifikitty::genes::CRYSTALLIZE_STEP;
+    if (conf - expected_conf).abs() > 1e-9 {
+        return fail(format!("gene confidence wrong: {conf}"));
+    }
+    eprintln!(
+        "reward loop ok: cracks={} pet_xp={} composite={} gene_conf={:.1} rank1={} headless=yes",
+        engine.cracked_count, ledger.xp, ledger.composite_delta, conf, mesh
+    );
+    ExitCode::SUCCESS
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         None | Some("sim") => cmd_sim(),
         Some("capture") => cmd_capture(),
+        Some("reward") => cmd_reward(),
         Some("engine") => cmd_engine(),
         Some("validate") => cmd_validate(),
         Some("help") | Some("-h") | Some("--help") => {
-            println!("usage: wifikitty [sim|capture|engine|validate|help]");
+            println!("usage: wifikitty [sim|capture|reward|engine|validate|help]");
             ExitCode::SUCCESS
         }
         Some(other) => {

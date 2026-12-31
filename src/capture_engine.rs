@@ -1341,4 +1341,123 @@ mod tests {
     fn reloaded_bandit_path(root: &std::path::Path) -> std::path::PathBuf {
         crate::state_store::StateStore::new(root).bandit_path()
     }
+
+    /// §9-M2 exit contract (verification policy §7): the full reward
+    /// loop end-to-end on the host — capture → submit → crack (local
+    /// fake backend) → reward events → pet ledger + learning
+    /// corrections, with a measurable strategy shift across epochs.
+    /// Pet XP accrues from cracks exactly once per crack; the ledger
+    /// rides the spine as a pure observer and agrees with the engine's
+    /// books at every epoch boundary.
+    #[test]
+    fn reward_loop_e2e_capture_to_pet_xp_and_strategy_shift() {
+        use crate::genes::{CRYSTALLIZE_STEP, GENE_BIRTH_CONFIDENCE};
+        use crate::rewards::RewardLedger;
+        use std::sync::{Arc, Mutex};
+
+        let catalog = Catalog::load_generated().expect("generated catalog");
+        let aps = demo_aps();
+        let mesh = "02:aa:bb:00:00:01";
+        let cafe = "02:aa:bb:00:00:02";
+        let cfg = CaptureConfig::default();
+        let mut engine = CaptureEngine::new();
+        let mut bus = EventBus::new();
+        let ledger = Arc::new(Mutex::new(RewardLedger::default()));
+        {
+            let sink = ledger.clone();
+            bus.subscribe(move |event: &EngineEvent| {
+                sink.lock().expect("ledger").consume(event, T0)
+            });
+        }
+        let interval = crate::targeting::DEFAULT_REVERIFY_INTERVAL_S;
+        let pipeline = |psk: &str| {
+            CrackSyncPipeline::new(vec![Box::new(
+                ManualBackend::from_text(&format!(r#"{{"bssid":"{mesh}","psk":"{psk}"}}"#))
+                    .expect("manual import"),
+            )])
+        };
+        let epoch = |engine: &mut CaptureEngine,
+                     driver: &mut FakeRadioDriver,
+                     oracle: &mut CrackSyncPipeline,
+                     bus: &mut EventBus,
+                     now: u64| {
+            engine
+                .epoch(
+                    &catalog,
+                    &demo_arms(),
+                    &ScopePolicy::default(),
+                    &RetryPolicy::default(),
+                    &cfg,
+                    now,
+                    driver,
+                    oracle,
+                    bus,
+                )
+                .expect("epoch ok")
+        };
+
+        // Epoch 1: capture → submit → crack mesh (local backend); the
+        // cafe material goes conclusive-negative.
+        let mut driver = FakeRadioDriver::new(aps.clone());
+        let mut p1 = pipeline("pw-demo");
+        let r1 = epoch(&mut engine, &mut driver, &mut p1, &mut bus, T0);
+        assert_eq!((r1.verified, r1.submitted, r1.cracked), (3, 3, 1));
+
+        // The pet ledger accrues XP from the crack — exactly once, in
+        // its own stream, with the themed kill-feed entry.
+        let book1 = ledger.lock().expect("ledger");
+        assert_eq!(book1.xp, XP_PER_CRACK, "pet XP accrues from cracks");
+        assert_eq!(book1.composite_delta, XP_PER_CRACK);
+        assert_eq!(book1.cracks, 1);
+        assert_eq!(book1.kill_feed.len(), 1);
+        assert!(book1.kill_feed[0].reason.contains("mesh-home"));
+        drop(book1);
+
+        // Learning corrections landed: the crack-validated target ranks
+        // first; the never-cracked cafe material decayed.
+        let rank1 = engine.bandit.rank();
+        assert_eq!(rank1[0].0, mesh, "crack-validated target ranks first");
+        assert_eq!(engine.bandit.target(cafe).expect("cafe").successes, 0);
+        let producer = engine.bandit.producer(mesh).expect("producer").to_string();
+        let conf1 = engine.genes.get(&producer).expect("gene").confidence;
+        assert_eq!(
+            conf1, GENE_BIRTH_CONFIDENCE,
+            "gene born at birth confidence"
+        );
+
+        // Epoch 2 (reverify due): the re-crack confirms — XP accrues
+        // again (real work, bounded by the reverify interval) and the
+        // ledger still agrees with the engine's books.
+        let mut p2 = pipeline("pw-demo");
+        let r2 = epoch(&mut engine, &mut driver, &mut p2, &mut bus, T0 + interval);
+        assert_eq!((r2.reverify_started, r2.cracked), (1, 1));
+        let book2 = ledger.lock().expect("ledger");
+        assert_eq!(book2.xp, 2 * XP_PER_CRACK);
+        assert_eq!(book2.composite_delta, 2 * XP_PER_CRACK);
+        assert_eq!(book2.cracks, 2);
+        assert_eq!(book2.kill_feed.len(), 2);
+        drop(book2);
+        assert_eq!(
+            engine.xp,
+            2 * XP_PER_CRACK,
+            "no double-count across streams"
+        );
+        assert_eq!(engine.cracked_count, 2);
+
+        // Measurable strategy shift across epochs: the gene's
+        // crack-validated confidence rose and the producing strategy
+        // banked telemetry + crack credits (10 + 100 per epoch).
+        let conf2 = engine.genes.get(&producer).expect("gene").confidence;
+        assert!(
+            (conf2 - (GENE_BIRTH_CONFIDENCE + CRYSTALLIZE_STEP)).abs() < 1e-9,
+            "re-validation raises confidence: {conf2}"
+        );
+        let ps = engine.bandit.strategy(&producer).expect("strategy");
+        assert!(
+            (ps.reward_sum - 220.0).abs() < 1e-9,
+            "strategy credits bank: {}",
+            ps.reward_sum
+        );
+        assert_eq!(engine.bandit.rank()[0].0, mesh, "ranking holds");
+    }
 }
