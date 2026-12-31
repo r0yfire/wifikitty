@@ -7,9 +7,12 @@
 
 use std::process::ExitCode;
 
+use std::sync::{Arc, Mutex};
 use wifikitty::catalog::Catalog;
 use wifikitty::dispatch::{RetryPolicy, ScopePolicy};
 use wifikitty::engine::{demo_oracle, EngineConfig, Orchestrator, DEFAULT_SCAN_INTERVAL_S};
+use wifikitty::event_bus::{EngineEvent, EventBus};
+use wifikitty::rewards::RewardLedger;
 use wifikitty::sim;
 
 fn cmd_validate() -> ExitCode {
@@ -46,7 +49,7 @@ fn cmd_sim() -> ExitCode {
     match sim::run_demo(&catalog) {
         Ok(out) => {
             for event in &out.events {
-                // SimEvent serialization is infallible for this data shape.
+                // EngineEvent serialization is infallible for this data shape.
                 let line = serde_json::to_string(event).expect("event serialization");
                 println!("{line}");
             }
@@ -95,8 +98,11 @@ fn cmd_engine() -> ExitCode {
         }
     };
     let mut orch = Orchestrator::new();
+    // §8.8 layout under one data root: loot/ + state/ + logs/.
+    let root = std::path::PathBuf::from("target/engine-demo");
     let cfg = EngineConfig {
-        loot_dir: Some(std::path::PathBuf::from("target/engine-demo")),
+        loot_dir: Some(root.join("loot")),
+        state_dir: Some(root.clone()),
         ..EngineConfig::default()
     };
     let scope = ScopePolicy {
@@ -106,7 +112,18 @@ fn cmd_engine() -> ExitCode {
     let arms = sim::parity_arms();
     let retry = RetryPolicy::default();
     let hosts = sim::demo_hosts();
-    let mut events = Vec::new();
+    // The spine: typed events out; the reward/pet ledger rides along as a
+    // pure observer (§8.1) and is self-checked against the engine's books.
+    let mut bus = EventBus::new();
+    let ledger = Arc::new(Mutex::new(RewardLedger::default()));
+    {
+        let sink = ledger.clone();
+        bus.subscribe(move |event: &EngineEvent| {
+            sink.lock()
+                .expect("ledger")
+                .consume(event, sim::DEMO_NOW_EPOCH_S);
+        });
+    }
     // Three epochs: full sweep, idle tick (intervals not due → cooldown /
     // skip-cracked behavior), then a due rescan.
     let t0 = sim::DEMO_NOW_EPOCH_S;
@@ -120,15 +137,47 @@ fn cmd_engine() -> ExitCode {
             now,
             &hosts,
             &demo_oracle,
-            &mut events,
+            &mut bus,
         ) {
             eprintln!("engine failed: {e}");
             return ExitCode::FAILURE;
         }
     }
-    for event in &events {
+    for event in bus.events() {
         let line = serde_json::to_string(event).expect("event serialization");
         println!("{line}");
+    }
+    // Wiring self-check: the reward/pet consumer must agree with the
+    // engine's own books, and the §8.8 state + audit must be on disk.
+    let ledger = ledger.lock().expect("ledger");
+    if ledger.xp != orch.xp || ledger.kill_feed.len() != orch.cracked.len() {
+        eprintln!(
+            "engine failed: reward ledger out of sync (xp {} vs {}, feed {} vs {})",
+            ledger.xp,
+            orch.xp,
+            ledger.kill_feed.len(),
+            orch.cracked.len()
+        );
+        return ExitCode::FAILURE;
+    }
+    let store = wifikitty::state_store::store_at(&root);
+    match store.load_state() {
+        Ok(Some(state)) if state.xp == orch.xp => {}
+        Ok(other) => {
+            eprintln!("engine failed: persisted state missing or stale: {other:?}");
+            return ExitCode::FAILURE;
+        }
+        Err(e) => {
+            eprintln!("engine failed: state store: {e}");
+            return ExitCode::FAILURE;
+        }
+    }
+    match store.audit_len() {
+        Ok(n) if n == bus.events().len() => {}
+        other => {
+            eprintln!("engine failed: audit ring incomplete: {other:?}");
+            return ExitCode::FAILURE;
+        }
     }
     eprintln!(
         "engine ok: cracked={} loot={} findings={} xp={}",

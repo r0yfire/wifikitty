@@ -1,4 +1,7 @@
-//! Post-join orchestrator engine — the "Bjorn layer" (PROJECT_PLAN §8.4).
+//! Post-join orchestrator engine — the "Bjorn layer" (PROJECT_PLAN §8.4),
+//! running on the core spine: typed [`EventBus`] events out (§8.1),
+//! versioned state + redacted audit persistence (§8.8) via
+//! [`crate::state_store`].
 //!
 //! The autonomous loop that runs after a network join: scheduled discovery
 //! → per-host identify → scheduled vuln assessment → armed brute-force
@@ -17,8 +20,10 @@ use crate::catalog::Catalog;
 use crate::dispatch::{
     self, Arms, Decision, DispatchRequest, DispatchState, RetryPolicy, ScopePolicy,
 };
+use crate::event_bus::{EngineEvent, EventBus};
 use crate::rewards::XP_PER_SERVICE_CRACK;
-use crate::sim::{FakeHost, SimEvent};
+use crate::sim::FakeHost;
+use crate::state_store::{store_at, EngineState, ENGINE_STATE_VERSION};
 
 /// Bjorn parity defaults (config/shared_config.json): rescan every 180 s,
 /// vuln re-assessment every 900 s.
@@ -38,6 +43,11 @@ pub struct EngineConfig {
     /// Optional directory for JSONL loot/findings persistence (§8.8 loot
     /// taxonomy: `loot.jsonl` + `findings.jsonl`). `None` = memory only.
     pub loot_dir: Option<PathBuf>,
+    /// Optional §8.8 data root (`/var/lib/wifikitty` on device): persists
+    /// the versioned engine state (`state/engine_state.json`) and the
+    /// redacted audit ring (`logs/audit.jsonl`) every epoch. `None` =
+    /// memory only.
+    pub state_dir: Option<PathBuf>,
 }
 
 impl Default for EngineConfig {
@@ -49,6 +59,7 @@ impl Default for EngineConfig {
             rate_limit_per_min: 30,
             daily_budget: 1_000,
             loot_dir: None,
+            state_dir: None,
         }
     }
 }
@@ -91,6 +102,8 @@ pub struct Orchestrator {
     pub findings: Vec<(String, u32)>,
     /// (host, service) credentials cracked, in order.
     pub cracked: Vec<(String, String)>,
+    /// Bus events already written to the audit ring (incremental audit).
+    audited_upto: usize,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -101,8 +114,10 @@ impl Orchestrator {
 
     /// Run one orchestrator epoch at `now`. `hosts` is the current network
     /// view (what discovery/ARP would report); `oracle` decides whether a
-    /// credential attempt succeeds. Appends to `events`; persists loot /
-    /// findings JSONL when [`EngineConfig::loot_dir`] is set.
+    /// credential attempt succeeds. Publishes typed events on `bus`;
+    /// persists loot / findings JSONL when [`EngineConfig::loot_dir`] is
+    /// set and the versioned state + audit ring when
+    /// [`EngineConfig::state_dir`] is set.
     pub fn step(
         &mut self,
         catalog: &Catalog,
@@ -113,7 +128,7 @@ impl Orchestrator {
         now: u64,
         hosts: &[FakeHost],
         oracle: &dyn Fn(&str, &str) -> bool,
-        events: &mut Vec<SimEvent>,
+        bus: &mut EventBus,
     ) -> Result<(), String> {
         // 1. Scheduled discovery (Bjorn scan_interval). No inventory → the
         //    epoch ends: nothing downstream may run without a scan.
@@ -131,13 +146,13 @@ impl Orchestrator {
                 None,
                 "network.discover_hosts",
                 serde_json::json!({"cidr": cfg.cidr, "max_hosts": 64}),
-                events,
+                bus,
             );
             if !ok {
-                return self.persist(cfg);
+                return self.persist(cfg, bus, now, arms);
             }
             self.last_scan = Some(now);
-            events.push(SimEvent::HostsDiscovered { hosts: hosts.len() });
+            bus.publish(EngineEvent::HostsDiscovered { hosts: hosts.len() });
         }
 
         // 2. Identify pass (source of per-target parent success).
@@ -155,7 +170,7 @@ impl Orchestrator {
                 Some(&h.open_ports),
                 "attack.identify_services",
                 serde_json::json!({"host": h.ip}),
-                events,
+                bus,
             ) {
                 self.state
                     .note_success("attack.identify_services", &h.ip, now);
@@ -183,12 +198,12 @@ impl Orchestrator {
                     Some(&h.open_ports),
                     "attack.vuln_scan",
                     serde_json::json!({"host": h.ip, "profile": "quick"}),
-                    events,
+                    bus,
                 )
             {
                 self.last_vuln.insert(h.ip.clone(), now);
                 self.findings.push((h.ip.clone(), h.vulns));
-                events.push(SimEvent::VulnFindings {
+                bus.publish(EngineEvent::VulnFindings {
                     host: h.ip.clone(),
                     count: h.vulns,
                 });
@@ -222,7 +237,7 @@ impl Orchestrator {
                         "port": port,
                         "wordlist": "small"
                     }),
-                    events,
+                    bus,
                 );
                 if !allowed {
                     continue;
@@ -232,11 +247,11 @@ impl Orchestrator {
                     self.cracked_set.insert((h.ip.clone(), service.to_string()));
                     self.cracked.push((h.ip.clone(), service.to_string()));
                     self.xp += XP_PER_SERVICE_CRACK;
-                    events.push(SimEvent::ServiceCracked {
+                    bus.publish(EngineEvent::ServiceCracked {
                         host: h.ip.clone(),
                         service,
                     });
-                    events.push(SimEvent::PetXp {
+                    bus.publish(EngineEvent::PetXp {
                         amount: XP_PER_SERVICE_CRACK,
                         reason: format!("service credential cracked: {service}@{}", h.ip),
                     });
@@ -256,11 +271,11 @@ impl Orchestrator {
                             "path": path,
                             "max_bytes": 1_048_576
                         }),
-                        events,
+                        bus,
                     ) {
                         let bytes = 64u64;
                         self.loot.push((path.clone(), bytes));
-                        events.push(SimEvent::LootRecorded { path, bytes });
+                        bus.publish(EngineEvent::LootRecorded { path, bytes });
                     }
                 } else {
                     self.state.note_failure(action, &h.ip, now);
@@ -268,7 +283,7 @@ impl Orchestrator {
             }
         }
 
-        self.persist(cfg)
+        self.persist(cfg, bus, now, arms)
     }
 
     /// One dispatch-gate call — the engine's only path to "allowed".
@@ -284,7 +299,7 @@ impl Orchestrator {
         open_ports: Option<&[u16]>,
         action: &str,
         params: serde_json::Value,
-        events: &mut Vec<SimEvent>,
+        bus: &mut EventBus,
     ) -> bool {
         let req = DispatchRequest {
             action_id: action,
@@ -306,7 +321,7 @@ impl Orchestrator {
         ) {
             Decision::Allowed => true,
             Decision::Denied(reason) => {
-                events.push(SimEvent::DispatchDenied {
+                bus.publish(EngineEvent::DispatchDenied {
                     action: action.to_string(),
                     reason,
                 });
@@ -315,41 +330,68 @@ impl Orchestrator {
         }
     }
 
-    /// JSONL persistence for the loot taxonomy (§8.8). Deterministic
-    /// overwrite per run; real deployments append under engine management.
-    fn persist(&self, cfg: &EngineConfig) -> Result<(), String> {
-        let Some(dir) = &cfg.loot_dir else {
-            return Ok(());
-        };
-        std::fs::create_dir_all(dir).map_err(|e| format!("loot_dir: {e}"))?;
-        let loot_lines: Vec<String> = self
-            .loot
-            .iter()
-            .map(|(path, bytes)| {
-                serde_json::to_string(&serde_json::json!({
-                    "kind": "stolen",
-                    "path": path,
-                    "bytes": bytes,
-                }))
-                .expect("serialization")
-            })
-            .collect();
-        std::fs::write(dir.join("loot.jsonl"), loot_lines.join("\n") + "\n")
-            .map_err(|e| format!("loot.jsonl: {e}"))?;
-        let finding_lines: Vec<String> = self
-            .findings
-            .iter()
-            .map(|(host, count)| {
-                serde_json::to_string(&serde_json::json!({
-                    "kind": "vuln",
-                    "host": host,
-                    "count": count,
-                }))
-                .expect("serialization")
-            })
-            .collect();
-        std::fs::write(dir.join("findings.jsonl"), finding_lines.join("\n") + "\n")
-            .map_err(|e| format!("findings.jsonl: {e}"))?;
+    /// Durability at epoch end (§8.8): deterministic loot/findings JSONL
+    /// overwrite (real deployments append under engine management) plus
+    /// the versioned engine state and the redacted audit ring when a
+    /// state root is configured. Audit is incremental: only bus events
+    /// since the last persisted epoch are written.
+    #[allow(clippy::too_many_arguments)]
+    fn persist(
+        &mut self,
+        cfg: &EngineConfig,
+        bus: &EventBus,
+        now: u64,
+        arms: &Arms,
+    ) -> Result<(), String> {
+        if let Some(dir) = &cfg.loot_dir {
+            std::fs::create_dir_all(dir).map_err(|e| format!("loot_dir: {e}"))?;
+            let loot_lines: Vec<String> = self
+                .loot
+                .iter()
+                .map(|(path, bytes)| {
+                    serde_json::to_string(&serde_json::json!({
+                        "kind": "stolen",
+                        "path": path,
+                        "bytes": bytes,
+                    }))
+                    .expect("serialization")
+                })
+                .collect();
+            std::fs::write(dir.join("loot.jsonl"), loot_lines.join("\n") + "\n")
+                .map_err(|e| format!("loot.jsonl: {e}"))?;
+            let finding_lines: Vec<String> = self
+                .findings
+                .iter()
+                .map(|(host, count)| {
+                    serde_json::to_string(&serde_json::json!({
+                        "kind": "vuln",
+                        "host": host,
+                        "count": count,
+                    }))
+                    .expect("serialization")
+                })
+                .collect();
+            std::fs::write(dir.join("findings.jsonl"), finding_lines.join("\n") + "\n")
+                .map_err(|e| format!("findings.jsonl: {e}"))?;
+        }
+        if let Some(root) = &cfg.state_dir {
+            let store = store_at(root);
+            let mut arm_names: Vec<String> = arms.armed.iter().cloned().collect();
+            arm_names.sort();
+            let state = EngineState {
+                version: ENGINE_STATE_VERSION,
+                arms: arm_names,
+                pause_reason: None,
+                updated_epoch_s: now,
+                xp: self.xp,
+                cracked_count: self.cracked.len(),
+            };
+            store.save_state(&state)?;
+            for event in bus.events_since(self.audited_upto) {
+                store.audit(event)?;
+            }
+            self.audited_upto = bus.events().len();
+        }
         Ok(())
     }
 }
@@ -358,7 +400,10 @@ impl Orchestrator {
 mod tests {
     use super::*;
     use crate::catalog::Catalog;
+    use crate::rewards::RewardLedger;
     use crate::sim::{demo_hosts, parity_arms, DEMO_NOW_EPOCH_S};
+    use crate::state_store::StateStore;
+    use std::sync::{Arc, Mutex};
 
     const T0: u64 = DEMO_NOW_EPOCH_S;
 
@@ -369,9 +414,22 @@ mod tests {
         }
     }
 
-    fn run_three_epochs(catalog: &Catalog, cfg: &EngineConfig) -> (Orchestrator, Vec<SimEvent>) {
+    fn temp_root(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "wifikitty-engine-test-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("temp root");
+        dir
+    }
+
+    fn run_three_epochs(catalog: &Catalog, cfg: &EngineConfig) -> (Orchestrator, Vec<EngineEvent>) {
         let mut orch = Orchestrator::new();
-        let mut events = Vec::new();
+        let mut bus = EventBus::new();
         let hosts = demo_hosts();
         let arms = parity_arms();
         let retry = RetryPolicy::default();
@@ -387,11 +445,11 @@ mod tests {
                 now,
                 &hosts,
                 &demo_oracle,
-                &mut events,
+                &mut bus,
             )
             .expect("epoch ok");
         }
-        (orch, events)
+        (orch, bus.events().to_vec())
     }
 
     #[test]
@@ -422,13 +480,13 @@ mod tests {
         // Scan scheduling: exactly two discovery passes across three epochs.
         let scans = events
             .iter()
-            .filter(|e| matches!(e, SimEvent::HostsDiscovered { .. }))
+            .filter(|e| matches!(e, EngineEvent::HostsDiscovered { .. }))
             .count();
         assert_eq!(scans, 2, "rescan only when the interval is due");
         // Idle epoch exercised the retry cooldown on the failed telnet.
         assert!(events.iter().any(|e| matches!(
             e,
-            SimEvent::DispatchDenied { action, reason }
+            EngineEvent::DispatchDenied { action, reason }
                 if action == "attack.bruteforce_telnet" && reason.contains("cooldown")
         )));
     }
@@ -437,7 +495,7 @@ mod tests {
     fn engine_never_touches_blacklisted_hosts() {
         let catalog = Catalog::load_generated().expect("generated catalog");
         let mut orch = Orchestrator::new();
-        let mut events = Vec::new();
+        let mut bus = EventBus::new();
         orch.step(
             &catalog,
             &parity_arms(),
@@ -447,29 +505,28 @@ mod tests {
             T0,
             &demo_hosts(),
             &demo_oracle,
-            &mut events,
+            &mut bus,
         )
         .expect("epoch ok");
         assert!(!orch.identified.contains("10.0.0.9"));
         assert!(!orch.cracked.iter().any(|(h, _)| h == "10.0.0.9"));
         // The blacklist denial itself is observable.
-        assert!(events.iter().any(|e| matches!(
+        assert!(bus.events().iter().any(|e| matches!(
             e,
-            SimEvent::DispatchDenied { reason, .. } if reason.contains("blacklisted")
+            EngineEvent::DispatchDenied { reason, .. } if reason.contains("blacklisted")
         )));
     }
 
     #[test]
     fn engine_persists_loot_and_findings_jsonl() {
         let catalog = Catalog::load_generated().expect("generated catalog");
-        let dir =
-            std::env::temp_dir().join(format!("wifikitty-engine-test-{}", std::process::id()));
+        let dir = temp_root("loot");
         let cfg = EngineConfig {
-            loot_dir: Some(dir.clone()),
+            loot_dir: Some(dir.join("loot")),
             ..EngineConfig::default()
         };
         let mut orch = Orchestrator::new();
-        let mut events = Vec::new();
+        let mut bus = EventBus::new();
         orch.step(
             &catalog,
             &parity_arms(),
@@ -479,10 +536,11 @@ mod tests {
             T0,
             &demo_hosts(),
             &demo_oracle,
-            &mut events,
+            &mut bus,
         )
         .expect("epoch ok");
-        let loot = std::fs::read_to_string(dir.join("loot.jsonl")).expect("loot.jsonl");
+        let loot =
+            std::fs::read_to_string(dir.join("loot").join("loot.jsonl")).expect("loot.jsonl");
         let lines: Vec<serde_json::Value> = loot
             .lines()
             .filter(|l| !l.is_empty())
@@ -490,8 +548,100 @@ mod tests {
             .collect();
         assert_eq!(lines.len(), orch.loot.len());
         assert!(lines.iter().all(|v| v["kind"] == "stolen"));
-        let findings = std::fs::read_to_string(dir.join("findings.jsonl")).expect("findings.jsonl");
+        let findings =
+            std::fs::read_to_string(dir.join("loot").join("findings.jsonl")).expect("findings");
         assert!(!findings.is_empty());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// §7/§8.1 wiring contract (the seam this task exists for): engine
+    /// events flow through the bus into the reward/pet consumer and the
+    /// state consumer — ledger XP/kill-feed match the orchestrator's own
+    /// books, the versioned state file matches, and every published event
+    /// lands in the redacted audit ring exactly once.
+    #[test]
+    fn engine_events_feed_reward_and_state_consumers() {
+        let catalog = Catalog::load_generated().expect("generated catalog");
+        let root = temp_root("consumers");
+        let cfg = EngineConfig {
+            state_dir: Some(root.clone()),
+            ..EngineConfig::default()
+        };
+        let store = StateStore::new(&root);
+
+        let mut bus = EventBus::new();
+        // Reward/pet consumer wired as a pure observer (§8.1).
+        let ledger = Arc::new(Mutex::new(RewardLedger::default()));
+        let ledger_sink = ledger.clone();
+        bus.subscribe(move |event: &EngineEvent| {
+            ledger_sink.lock().expect("ledger").consume(event, T0);
+        });
+
+        let mut orch = Orchestrator::new();
+        let arms = parity_arms();
+        let hosts = demo_hosts();
+        for now in [T0, T0 + 1, T0 + DEFAULT_SCAN_INTERVAL_S] {
+            orch.step(
+                &catalog,
+                &arms,
+                &scope(),
+                &RetryPolicy::default(),
+                &cfg,
+                now,
+                &hosts,
+                &demo_oracle,
+                &mut bus,
+            )
+            .expect("epoch ok");
+        }
+
+        // Producer → reward/pet consumer: the ledger's books match.
+        let ledger = ledger.lock().expect("ledger");
+        assert_eq!(ledger.xp, orch.xp, "pet XP stream must match engine");
+        assert_eq!(
+            ledger.kill_feed.len(),
+            orch.cracked.len(),
+            "one kill-feed entry per service crack"
+        );
+        assert!(
+            ledger
+                .kill_feed
+                .iter()
+                .all(|k| k.amount == XP_PER_SERVICE_CRACK),
+            "service cracks are the highest XP tier"
+        );
+        assert_eq!(ledger.cracks as usize, orch.cracked.len());
+        drop(ledger);
+
+        // Producer → state consumer: versioned state on disk matches.
+        let state = store
+            .load_state()
+            .expect("state loads")
+            .expect("state persisted");
+        assert_eq!(state.version, ENGINE_STATE_VERSION);
+        let mut expected_arms: Vec<String> = arms.armed.iter().cloned().collect();
+        expected_arms.sort();
+        assert_eq!(state.arms, expected_arms, "arm snapshot must round-trip");
+        assert_eq!(state.xp, orch.xp);
+        assert_eq!(state.cracked_count, orch.cracked.len());
+        assert_eq!(state.updated_epoch_s, T0 + DEFAULT_SCAN_INTERVAL_S);
+
+        // Producer → audit consumer: every event, once, as redacted JSONL.
+        assert_eq!(
+            store.audit_len().expect("audit len"),
+            bus.events().len(),
+            "audit ring must hold every published event"
+        );
+        let raw = std::fs::read_to_string(store.audit_path()).expect("audit file");
+        let audited: Vec<serde_json::Value> = raw
+            .lines()
+            .filter(|l| !l.is_empty())
+            .map(|l| serde_json::from_str(l).expect("valid JSONL"))
+            .collect();
+        assert_eq!(audited.len(), bus.events().len());
+        for (ev, line) in bus.events().iter().zip(&audited) {
+            assert_eq!(line["event"], ev.kind(), "audit order must match bus");
+        }
+        std::fs::remove_dir_all(&root).ok();
     }
 }

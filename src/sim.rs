@@ -10,12 +10,11 @@
 //! real monitor-mode driver implements the same [`RadioDriver`] contracts
 //! later (§9-M1); contract tests pin both sides of every seam (§7).
 
-use serde::Serialize;
-
 use crate::catalog::Catalog;
 use crate::dispatch::{
     self, Arms, Decision, DispatchRequest, DispatchState, RetryPolicy, ScopePolicy,
 };
+use crate::event_bus::{EngineEvent, EventBus};
 use crate::manifest::{CaptureQuality, ManifestStore};
 use crate::radio::{
     accept_capture, select_lever, BssInfo, CaptureEvidence, Lever, RadioDriver, RadioError,
@@ -36,68 +35,6 @@ pub struct FakeAp {
     pub clients: u32,
     /// Whether the fake cracker succeeds on this AP.
     pub crackable: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(tag = "event", rename_all = "snake_case")]
-pub enum SimEvent {
-    Scan {
-        aps: usize,
-    },
-    SkippedNoClients {
-        bssid: String,
-    },
-    LeverSelected {
-        bssid: String,
-        lever: &'static str,
-    },
-    DispatchDenied {
-        action: String,
-        reason: String,
-    },
-    CaptureVerified {
-        bssid: String,
-        quality: &'static str,
-    },
-    /// Evidence failed verified acceptance (§8.3): rejected before the
-    /// manifest — no false-positive reward.
-    CaptureRejected {
-        bssid: String,
-    },
-    ManifestAppended {
-        bssid: String,
-    },
-    Submitted {
-        bssid: String,
-    },
-    CrackSync {
-        bssid: String,
-        cracked: bool,
-    },
-    Reward {
-        bssid: String,
-        delta: i32,
-    },
-    PetXp {
-        amount: i32,
-        reason: String,
-    },
-    // --- parity hunt (post-join network attack pipeline) ---
-    HostsDiscovered {
-        hosts: usize,
-    },
-    VulnFindings {
-        host: String,
-        count: u32,
-    },
-    ServiceCracked {
-        host: String,
-        service: &'static str,
-    },
-    LootRecorded {
-        path: String,
-        bytes: u64,
-    },
 }
 
 /// PMF-aware lever selection (ADR-0006) — delegates to the single policy
@@ -260,7 +197,7 @@ pub fn demo_arms() -> Arms {
 
 #[derive(Debug)]
 pub struct SimOutput {
-    pub events: Vec<SimEvent>,
+    pub events: Vec<EngineEvent>,
     pub manifest: ManifestStore,
     pub total_xp: i32,
 }
@@ -276,7 +213,7 @@ fn dispatch(
     params: serde_json::Value,
     now: u64,
     open_ports: Option<&[u16]>,
-    events: &mut Vec<SimEvent>,
+    bus: &mut EventBus,
 ) -> bool {
     let req = DispatchRequest {
         action_id,
@@ -288,7 +225,7 @@ fn dispatch(
     match dispatch::check(catalog, arms, scope, retry, state, req, now, 30, 1_000) {
         Decision::Allowed => true,
         Decision::Denied(reason) => {
-            events.push(SimEvent::DispatchDenied {
+            bus.publish(EngineEvent::DispatchDenied {
                 action: action_id.to_string(),
                 reason,
             });
@@ -301,7 +238,7 @@ fn dispatch(
 /// resulting manifest. This is the M0 exit demo: catalog validates, the
 /// whole capture → crack → reward loop runs, zero hardware.
 pub fn run_scripted_hunt(catalog: &Catalog, aps: &[FakeAp]) -> SimOutput {
-    let mut events = Vec::new();
+    let mut bus = EventBus::new();
     let mut manifest = ManifestStore::new();
     let mut state = DispatchState::default();
     let arms = demo_arms();
@@ -309,7 +246,7 @@ pub fn run_scripted_hunt(catalog: &Catalog, aps: &[FakeAp]) -> SimOutput {
     let retry = RetryPolicy::default();
     let now = DEMO_NOW_EPOCH_S;
 
-    events.push(SimEvent::Scan { aps: aps.len() });
+    bus.publish(EngineEvent::Scan { aps: aps.len() });
 
     // --- L2 capture phase (monitor mode) through the radio-driver seam ---
     let mut driver = FakeRadioDriver::new(aps.to_vec());
@@ -319,13 +256,13 @@ pub fn run_scripted_hunt(catalog: &Catalog, aps: &[FakeAp]) -> SimOutput {
     for bss in &bsses {
         // Pre-scan client gate: skip APs with no observed clients.
         if bss.clients == 0 {
-            events.push(SimEvent::SkippedNoClients {
+            bus.publish(EngineEvent::SkippedNoClients {
                 bssid: bss.bssid.clone(),
             });
             continue;
         }
         let lever = select_lever(bss.pmf);
-        events.push(SimEvent::LeverSelected {
+        bus.publish(EngineEvent::LeverSelected {
             bssid: bss.bssid.clone(),
             lever: lever.name(),
         });
@@ -339,7 +276,7 @@ pub fn run_scripted_hunt(catalog: &Catalog, aps: &[FakeAp]) -> SimOutput {
             serde_json::json!({"bssid": bss.bssid, "channel": bss.channel}),
             now,
             None,
-            &mut events,
+            &mut bus,
         );
         if !ok {
             continue;
@@ -350,11 +287,11 @@ pub fn run_scripted_hunt(catalog: &Catalog, aps: &[FakeAp]) -> SimOutput {
             .apply_lever(lever, &bss.bssid)
             .expect("bssid came from this driver's own scan");
         match accept_capture(&evidence) {
-            None => events.push(SimEvent::CaptureRejected {
+            None => bus.publish(EngineEvent::CaptureRejected {
                 bssid: bss.bssid.clone(),
             }),
             Some(quality) => {
-                events.push(SimEvent::CaptureVerified {
+                bus.publish(EngineEvent::CaptureVerified {
                     bssid: bss.bssid.clone(),
                     quality: match quality {
                         CaptureQuality::Pmkid => "pmkid",
@@ -363,12 +300,12 @@ pub fn run_scripted_hunt(catalog: &Catalog, aps: &[FakeAp]) -> SimOutput {
                     },
                 });
                 manifest.record_capture(&bss.bssid, &bss.ssid, bss.channel, bss.pmf, quality, now);
-                events.push(SimEvent::ManifestAppended {
+                bus.publish(EngineEvent::ManifestAppended {
                     bssid: bss.bssid.clone(),
                 });
                 if arms.is_armed("crack_upload") && manifest.mark_submitted(&bss.bssid, now).is_ok()
                 {
-                    events.push(SimEvent::Submitted {
+                    bus.publish(EngineEvent::Submitted {
                         bssid: bss.bssid.clone(),
                     });
                 }
@@ -392,7 +329,7 @@ pub fn run_scripted_hunt(catalog: &Catalog, aps: &[FakeAp]) -> SimOutput {
             serde_json::json!({"host": host, "port": 22, "wordlist": "small"}),
             now,
             Some(&ssh_ports),
-            &mut events,
+            &mut bus,
         );
         if dispatch(
             catalog,
@@ -404,7 +341,7 @@ pub fn run_scripted_hunt(catalog: &Catalog, aps: &[FakeAp]) -> SimOutput {
             serde_json::json!({"host": host}),
             now,
             None,
-            &mut events,
+            &mut bus,
         ) {
             state.note_success("attack.identify_services", host, now);
             if dispatch(
@@ -417,7 +354,7 @@ pub fn run_scripted_hunt(catalog: &Catalog, aps: &[FakeAp]) -> SimOutput {
                 serde_json::json!({"host": host, "port": 22, "wordlist": "small"}),
                 now,
                 Some(&ssh_ports),
-                &mut events,
+                &mut bus,
             ) {
                 state.note_success("attack.bruteforce_ssh", host, now);
                 // Exfil child: ungated now, but its arm (`exfil`) is
@@ -436,7 +373,7 @@ pub fn run_scripted_hunt(catalog: &Catalog, aps: &[FakeAp]) -> SimOutput {
                     }),
                     now,
                     None,
-                    &mut events,
+                    &mut bus,
                 );
             }
         }
@@ -458,17 +395,17 @@ pub fn run_scripted_hunt(catalog: &Catalog, aps: &[FakeAp]) -> SimOutput {
         })
         .collect();
     for (bssid, ssid, cracked) in snapshot {
-        events.push(SimEvent::CrackSync {
+        bus.publish(EngineEvent::CrackSync {
             bssid: bssid.clone(),
             cracked,
         });
         if cracked && manifest.mark_cracked(&bssid, now).is_ok() {
-            events.push(SimEvent::Reward {
+            bus.publish(EngineEvent::Reward {
                 bssid: bssid.clone(),
                 delta: XP_PER_CRACK,
             });
             total_xp += XP_PER_CRACK;
-            events.push(SimEvent::PetXp {
+            bus.publish(EngineEvent::PetXp {
                 amount: XP_PER_CRACK,
                 reason: format!("handshake cracked: {ssid}"),
             });
@@ -476,7 +413,7 @@ pub fn run_scripted_hunt(catalog: &Catalog, aps: &[FakeAp]) -> SimOutput {
     }
 
     SimOutput {
-        events,
+        events: bus.events().to_vec(),
         manifest,
         total_xp,
     }
@@ -532,7 +469,7 @@ pub fn parity_arms() -> Arms {
 
 #[derive(Debug)]
 pub struct ParityOutput {
-    pub events: Vec<SimEvent>,
+    pub events: Vec<EngineEvent>,
     /// (loot path, bytes) recorded into the loot taxonomy.
     pub loot: Vec<(String, u64)>,
     /// (host, service) credentials cracked during the hunt.
@@ -545,7 +482,7 @@ pub struct ParityOutput {
 /// exfil → loot records, with every dispatch-gate denial path exercised
 /// (parent gate, port condition fail-closed, blacklist, retry cooldown).
 pub fn run_parity_hunt(catalog: &Catalog, hosts: &[FakeHost]) -> ParityOutput {
-    let mut events = Vec::new();
+    let mut bus = EventBus::new();
     let mut state = DispatchState::default();
     let arms = parity_arms();
     let scope = ScopePolicy {
@@ -564,10 +501,10 @@ pub fn run_parity_hunt(catalog: &Catalog, hosts: &[FakeHost]) -> ParityOutput {
              params: serde_json::Value,
              now: u64,
              ports: Option<&[u16]>,
-             events: &mut Vec<SimEvent>|
+             bus: &mut EventBus|
      -> bool {
         dispatch(
-            catalog, &arms, &scope, &retry, state, action, params, now, ports, events,
+            catalog, &arms, &scope, &retry, state, action, params, now, ports, bus,
         )
     };
 
@@ -579,7 +516,7 @@ pub fn run_parity_hunt(catalog: &Catalog, hosts: &[FakeHost]) -> ParityOutput {
         serde_json::json!({"host": "10.0.0.20", "profile": "quick"}),
         now,
         None,
-        &mut events,
+        &mut bus,
     );
 
     // Discovery.
@@ -590,9 +527,9 @@ pub fn run_parity_hunt(catalog: &Catalog, hosts: &[FakeHost]) -> ParityOutput {
         serde_json::json!({"cidr": "10.0.0.0/24", "max_hosts": 64}),
         now,
         None,
-        &mut events,
+        &mut bus,
     ) {
-        events.push(SimEvent::HostsDiscovered { hosts: hosts.len() });
+        bus.publish(EngineEvent::HostsDiscovered { hosts: hosts.len() });
     }
 
     // Identify pass (per-target parent success; blacklist denial on .9).
@@ -604,7 +541,7 @@ pub fn run_parity_hunt(catalog: &Catalog, hosts: &[FakeHost]) -> ParityOutput {
             serde_json::json!({"host": h.ip}),
             now,
             Some(&h.open_ports),
-            &mut events,
+            &mut bus,
         ) {
             state.note_success("attack.identify_services", &h.ip, now);
         }
@@ -622,9 +559,9 @@ pub fn run_parity_hunt(catalog: &Catalog, hosts: &[FakeHost]) -> ParityOutput {
             serde_json::json!({"host": h.ip, "profile": "quick"}),
             now,
             Some(&h.open_ports),
-            &mut events,
+            &mut bus,
         ) {
-            events.push(SimEvent::VulnFindings {
+            bus.publish(EngineEvent::VulnFindings {
                 host: h.ip.clone(),
                 count: h.vulns,
             });
@@ -641,7 +578,7 @@ pub fn run_parity_hunt(catalog: &Catalog, hosts: &[FakeHost]) -> ParityOutput {
         serde_json::json!({"host": nas.ip, "port": 21, "wordlist": "small"}),
         now,
         None,
-        &mut events,
+        &mut bus,
     );
 
     // Port-condition denial: SSH on the printer (80/443 open, 22 closed).
@@ -653,7 +590,7 @@ pub fn run_parity_hunt(catalog: &Catalog, hosts: &[FakeHost]) -> ParityOutput {
         serde_json::json!({"host": printer.ip, "port": 22, "wordlist": "small"}),
         now,
         Some(&printer.open_ports),
-        &mut events,
+        &mut bus,
     );
 
     // SSH crack on the labbox → unlocks the exfil child for that target.
@@ -665,16 +602,16 @@ pub fn run_parity_hunt(catalog: &Catalog, hosts: &[FakeHost]) -> ParityOutput {
         serde_json::json!({"host": labbox.ip, "port": 22, "wordlist": "small"}),
         now,
         Some(&labbox.open_ports),
-        &mut events,
+        &mut bus,
     ) {
         state.note_success("attack.bruteforce_ssh", &labbox.ip, now);
         cracked.push((labbox.ip.clone(), "ssh"));
         total_xp += XP_PER_SERVICE_CRACK;
-        events.push(SimEvent::ServiceCracked {
+        bus.publish(EngineEvent::ServiceCracked {
             host: labbox.ip.clone(),
             service: "ssh",
         });
-        events.push(SimEvent::PetXp {
+        bus.publish(EngineEvent::PetXp {
             amount: XP_PER_SERVICE_CRACK,
             reason: format!("service credential cracked: ssh@{}", labbox.ip),
         });
@@ -689,11 +626,11 @@ pub fn run_parity_hunt(catalog: &Catalog, hosts: &[FakeHost]) -> ParityOutput {
             }),
             now,
             None,
-            &mut events,
+            &mut bus,
         ) {
             let bytes = 411u64;
             loot.push(("/loot/data_stolen/id_ed25519".to_string(), bytes));
-            events.push(SimEvent::LootRecorded {
+            bus.publish(EngineEvent::LootRecorded {
                 path: "/loot/data_stolen/id_ed25519".to_string(),
                 bytes,
             });
@@ -709,7 +646,7 @@ pub fn run_parity_hunt(catalog: &Catalog, hosts: &[FakeHost]) -> ParityOutput {
         serde_json::json!({"host": nas.ip, "port": 21, "wordlist": "small"}),
         now,
         Some(&nas.open_ports),
-        &mut events,
+        &mut bus,
     ) {
         state.note_failure("attack.bruteforce_ftp", &nas.ip, now);
     }
@@ -721,7 +658,7 @@ pub fn run_parity_hunt(catalog: &Catalog, hosts: &[FakeHost]) -> ParityOutput {
         serde_json::json!({"host": nas.ip, "port": 21, "wordlist": "small"}),
         now,
         Some(&nas.open_ports),
-        &mut events,
+        &mut bus,
     );
     now += retry.failed_cooldown_s + 1;
     if d(
@@ -731,16 +668,16 @@ pub fn run_parity_hunt(catalog: &Catalog, hosts: &[FakeHost]) -> ParityOutput {
         serde_json::json!({"host": nas.ip, "port": 21, "wordlist": "small"}),
         now,
         Some(&nas.open_ports),
-        &mut events,
+        &mut bus,
     ) {
         state.note_success("attack.bruteforce_ftp", &nas.ip, now);
         cracked.push((nas.ip.clone(), "ftp"));
         total_xp += XP_PER_SERVICE_CRACK;
-        events.push(SimEvent::ServiceCracked {
+        bus.publish(EngineEvent::ServiceCracked {
             host: nas.ip.clone(),
             service: "ftp",
         });
-        events.push(SimEvent::PetXp {
+        bus.publish(EngineEvent::PetXp {
             amount: XP_PER_SERVICE_CRACK,
             reason: format!("service credential cracked: ftp@{}", nas.ip),
         });
@@ -754,16 +691,16 @@ pub fn run_parity_hunt(catalog: &Catalog, hosts: &[FakeHost]) -> ParityOutput {
         serde_json::json!({"host": nas.ip, "port": 445, "wordlist": "small"}),
         now,
         Some(&nas.open_ports),
-        &mut events,
+        &mut bus,
     ) {
         state.note_success("attack.bruteforce_smb", &nas.ip, now);
         cracked.push((nas.ip.clone(), "smb"));
         total_xp += XP_PER_SERVICE_CRACK;
-        events.push(SimEvent::ServiceCracked {
+        bus.publish(EngineEvent::ServiceCracked {
             host: nas.ip.clone(),
             service: "smb",
         });
-        events.push(SimEvent::PetXp {
+        bus.publish(EngineEvent::PetXp {
             amount: XP_PER_SERVICE_CRACK,
             reason: format!("service credential cracked: smb@{}", nas.ip),
         });
@@ -778,12 +715,12 @@ pub fn run_parity_hunt(catalog: &Catalog, hosts: &[FakeHost]) -> ParityOutput {
         serde_json::json!({"host": labbox.ip, "port": 23, "wordlist": "small"}),
         now,
         Some(&labbox.open_ports),
-        &mut events,
+        &mut bus,
     );
     state.note_failure("attack.bruteforce_telnet", &labbox.ip, now);
 
     ParityOutput {
-        events,
+        events: bus.events().to_vec(),
         loot,
         cracked_services: cracked,
         total_xp,
@@ -807,7 +744,7 @@ pub fn run_demo(catalog: &Catalog) -> Result<SimOutput, String> {
         .events
         .iter()
         .filter_map(|e| match e {
-            SimEvent::DispatchDenied { action, .. } => Some(action.as_str()),
+            EngineEvent::DispatchDenied { action, .. } => Some(action.as_str()),
             _ => None,
         })
         .collect();
@@ -832,7 +769,7 @@ pub fn run_parity_demo(catalog: &Catalog) -> Result<ParityOutput, String> {
         .events
         .iter()
         .filter_map(|e| match e {
-            SimEvent::DispatchDenied { reason, .. } => Some(reason.clone()),
+            EngineEvent::DispatchDenied { reason, .. } => Some(reason.clone()),
             _ => None,
         })
         .collect();
@@ -1068,13 +1005,13 @@ mod tests {
         assert!(out
             .events
             .iter()
-            .any(|e| matches!(e, SimEvent::SkippedNoClients { .. })));
+            .any(|e| matches!(e, EngineEvent::SkippedNoClients { .. })));
         // Two captures, both cracked, reward flowed to the pet.
         assert_eq!(out.manifest.count_state(ManifestState::Cracked), 2);
         assert_eq!(out.total_xp, 2 * XP_PER_CRACK);
         assert!(out.events.iter().any(|e| matches!(
             e,
-            SimEvent::Reward { delta, .. } if *delta == XP_PER_CRACK
+            EngineEvent::Reward { delta, .. } if *delta == XP_PER_CRACK
         )));
     }
 
@@ -1094,10 +1031,10 @@ mod tests {
         assert!(out
             .events
             .iter()
-            .any(|e| matches!(e, SimEvent::HostsDiscovered { hosts: 4 })));
+            .any(|e| matches!(e, EngineEvent::HostsDiscovered { hosts: 4 })));
         assert!(out
             .events
             .iter()
-            .any(|e| matches!(e, SimEvent::LootRecorded { bytes, .. } if *bytes > 0)));
+            .any(|e| matches!(e, EngineEvent::LootRecorded { bytes, .. } if *bytes > 0)));
     }
 }

@@ -1,0 +1,333 @@
+//! Core event bus (PROJECT_PLAN §8.1 `core/event_bus`).
+//!
+//! Typed engine events are the spine: producers (sim harness, orchestrator,
+//! drivers) publish; surfaces (reward ledger, pet state, state store,
+//! e-ink, webhooks) are **observers, never control flow** — sinks receive
+//! `&EngineEvent` and cannot mutate the log or steer the engine. The event
+//! shape is stable across the JSONL surfaces (`wifikitty sim`, `engine`
+//! demos, audit log): `{"event": "<snake_case>", ...}`.
+
+use std::fmt;
+
+use serde::Serialize;
+
+/// Every typed event the engine spine emits (§8.1). Serialization is the
+/// public contract: variant names + fields are what every consumer (Rust
+/// sinks, JSONL stdout, audit log) reads.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum EngineEvent {
+    Scan {
+        aps: usize,
+    },
+    SkippedNoClients {
+        bssid: String,
+    },
+    LeverSelected {
+        bssid: String,
+        lever: &'static str,
+    },
+    DispatchDenied {
+        action: String,
+        reason: String,
+    },
+    CaptureVerified {
+        bssid: String,
+        quality: &'static str,
+    },
+    /// Evidence failed verified acceptance (§8.3): rejected before the
+    /// manifest — no false-positive reward.
+    CaptureRejected {
+        bssid: String,
+    },
+    ManifestAppended {
+        bssid: String,
+    },
+    Submitted {
+        bssid: String,
+    },
+    CrackSync {
+        bssid: String,
+        cracked: bool,
+    },
+    Reward {
+        bssid: String,
+        delta: i32,
+    },
+    PetXp {
+        amount: i32,
+        reason: String,
+    },
+    // --- post-join network attack pipeline (docs/bjorn-parity.md) ---
+    HostsDiscovered {
+        hosts: usize,
+    },
+    VulnFindings {
+        host: String,
+        count: u32,
+    },
+    ServiceCracked {
+        host: String,
+        service: &'static str,
+    },
+    LootRecorded {
+        path: String,
+        bytes: u64,
+    },
+}
+
+impl EngineEvent {
+    /// Stable snake-case event name (audit/consumer routing key). Mirrors
+    /// the serde tag exactly — pinned by `event_jsonl_contract`.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            EngineEvent::Scan { .. } => "scan",
+            EngineEvent::SkippedNoClients { .. } => "skipped_no_clients",
+            EngineEvent::LeverSelected { .. } => "lever_selected",
+            EngineEvent::DispatchDenied { .. } => "dispatch_denied",
+            EngineEvent::CaptureVerified { .. } => "capture_verified",
+            EngineEvent::CaptureRejected { .. } => "capture_rejected",
+            EngineEvent::ManifestAppended { .. } => "manifest_appended",
+            EngineEvent::Submitted { .. } => "submitted",
+            EngineEvent::CrackSync { .. } => "crack_sync",
+            EngineEvent::Reward { .. } => "reward",
+            EngineEvent::PetXp { .. } => "pet_xp",
+            EngineEvent::HostsDiscovered { .. } => "hosts_discovered",
+            EngineEvent::VulnFindings { .. } => "vuln_findings",
+            EngineEvent::ServiceCracked { .. } => "service_cracked",
+            EngineEvent::LootRecorded { .. } => "loot_recorded",
+        }
+    }
+
+    /// JSONL line for this event (stdout demos, audit log).
+    pub fn to_jsonl(&self) -> String {
+        serde_json::to_string(self).expect("event serialization is infallible")
+    }
+}
+
+/// The typed event bus: an ordered log plus read-only observer sinks.
+///
+/// Control-flow guarantee (§8.1): sinks are `FnMut(&EngineEvent)` — they
+/// observe every event exactly once, in publish order, and structurally
+/// cannot alter the log, reject events, or feed back into the producer.
+/// An observer sink (§8.1): receives every event published after
+/// registration, in order, read-only — `&EngineEvent` is the structural
+/// guarantee that surfaces never become control flow.
+pub type Sink = Box<dyn FnMut(&EngineEvent) + Send>;
+
+#[derive(Default)]
+pub struct EventBus {
+    events: Vec<EngineEvent>,
+    sinks: Vec<Sink>,
+}
+
+impl fmt::Debug for EventBus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EventBus")
+            .field("events", &self.events)
+            .field("sinks", &self.sinks.len())
+            .finish()
+    }
+}
+
+impl EventBus {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Register an observer (reward ledger, pet state, state store audit,
+    /// e-ink/webhook surface...). Called for every event published after
+    /// registration, in order.
+    pub fn subscribe(&mut self, sink: impl FnMut(&EngineEvent) + Send + 'static) {
+        self.sinks.push(Box::new(sink));
+    }
+
+    /// Publish one event: append to the log, then notify observers. The
+    /// log is authoritative even if a sink panics-free does nothing.
+    pub fn publish(&mut self, event: EngineEvent) {
+        for sink in &mut self.sinks {
+            sink(&event);
+        }
+        self.events.push(event);
+    }
+
+    /// The full ordered event log (the durable spine record).
+    pub fn events(&self) -> &[EngineEvent] {
+        &self.events
+    }
+
+    /// Events published at indices `from..` (incremental consumers, e.g.
+    /// the state store's audit writer).
+    pub fn events_since(&self, from: usize) -> &[EngineEvent] {
+        self.events.get(from..).unwrap_or(&[])
+    }
+
+    /// Whole log as JSONL lines (CLI demos, webhook replay).
+    pub fn to_jsonl(&self) -> String {
+        self.events
+            .iter()
+            .map(|e| e.to_jsonl())
+            .collect::<Vec<_>>()
+            .join("\n")
+            + if self.events.is_empty() { "" } else { "\n" }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    /// §8.1 contract: observers receive every event, in publish order,
+    /// with full fidelity (the reward/pet/state consumer wiring).
+    #[test]
+    fn observers_receive_every_event_in_order() {
+        let mut bus = EventBus::new();
+        let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(vec![]));
+        let sink_log = seen.clone();
+        bus.subscribe(move |ev: &EngineEvent| {
+            sink_log.lock().unwrap().push(ev.kind().to_string());
+        });
+        bus.publish(EngineEvent::Scan { aps: 3 });
+        bus.publish(EngineEvent::PetXp {
+            amount: 150,
+            reason: "service credential cracked: ssh@10.0.0.52".into(),
+        });
+        bus.publish(EngineEvent::LootRecorded {
+            path: "/loot/data_stolen/ssh@10.0.0.52".into(),
+            bytes: 64,
+        });
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec!["scan", "pet_xp", "loot_recorded"]
+        );
+        // The log matches what observers saw.
+        assert_eq!(bus.events().len(), 3);
+        assert_eq!(
+            bus.events()[1],
+            EngineEvent::PetXp {
+                amount: 150,
+                reason: "service credential cracked: ssh@10.0.0.52".into()
+            }
+        );
+    }
+
+    /// §8.1 contract: surfaces are observers, never control flow — a bus
+    /// with observers attached produces a byte-identical log to the same
+    /// producer run with no observers (and sinks cannot mutate events).
+    #[test]
+    fn observers_never_change_control_flow() {
+        fn produce(bus: &mut EventBus) {
+            bus.publish(EngineEvent::Scan { aps: 2 });
+            bus.publish(EngineEvent::DispatchDenied {
+                action: "attack.bruteforce_ssh".into(),
+                reason: "requires arm `join_attack`".into(),
+            });
+            bus.publish(EngineEvent::CaptureVerified {
+                bssid: "02:aa:bb:00:00:01".into(),
+                quality: "eapol",
+            });
+        }
+        let mut plain = EventBus::new();
+        produce(&mut plain);
+
+        let mut observed = EventBus::new();
+        // A hostile-ish observer: counts, logs, and tries everything an
+        // observer can do — which is nothing to the log.
+        let counter = Arc::new(Mutex::new(0u32));
+        let c = counter.clone();
+        observed.subscribe(move |_ev| {
+            *c.lock().unwrap() += 1;
+        });
+        produce(&mut observed);
+
+        assert_eq!(*counter.lock().unwrap(), 3);
+        assert_eq!(
+            plain.to_jsonl(),
+            observed.to_jsonl(),
+            "observer attachment must not perturb the event log"
+        );
+    }
+
+    /// The JSONL surface contract: tagged snake-case events round-trip
+    /// through the exact lines CLI demos and the audit log emit.
+    #[test]
+    fn event_jsonl_contract() {
+        let ev = EngineEvent::CaptureVerified {
+            bssid: "02:aa:bb:00:00:02".into(),
+            quality: "pmkid",
+        };
+        let line = ev.to_jsonl();
+        assert_eq!(
+            line,
+            r#"{"event":"capture_verified","bssid":"02:aa:bb:00:00:02","quality":"pmkid"}"#
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&line).expect("valid JSONL");
+        assert_eq!(parsed["event"], "capture_verified");
+        assert_eq!(parsed["quality"], "pmkid");
+
+        let mut bus = EventBus::new();
+        bus.publish(ev);
+        bus.publish(EngineEvent::Scan { aps: 0 });
+        assert_eq!(
+            bus.to_jsonl(),
+            line + "\n" + r#"{"event":"scan","aps":0}"# + "\n"
+        );
+    }
+
+    /// `kind()` (consumer routing) must never drift from the serde tag
+    /// (the wire contract): one representative per variant, both checked.
+    #[test]
+    fn kind_matches_serde_tag_for_every_variant() {
+        let samples = vec![
+            EngineEvent::Scan { aps: 0 },
+            EngineEvent::SkippedNoClients { bssid: "b".into() },
+            EngineEvent::LeverSelected {
+                bssid: "b".into(),
+                lever: "passive",
+            },
+            EngineEvent::DispatchDenied {
+                action: "a".into(),
+                reason: "r".into(),
+            },
+            EngineEvent::CaptureVerified {
+                bssid: "b".into(),
+                quality: "pmkid",
+            },
+            EngineEvent::CaptureRejected { bssid: "b".into() },
+            EngineEvent::ManifestAppended { bssid: "b".into() },
+            EngineEvent::Submitted { bssid: "b".into() },
+            EngineEvent::CrackSync {
+                bssid: "b".into(),
+                cracked: true,
+            },
+            EngineEvent::Reward {
+                bssid: "b".into(),
+                delta: 1,
+            },
+            EngineEvent::PetXp {
+                amount: 1,
+                reason: "r".into(),
+            },
+            EngineEvent::HostsDiscovered { hosts: 0 },
+            EngineEvent::VulnFindings {
+                host: "h".into(),
+                count: 0,
+            },
+            EngineEvent::ServiceCracked {
+                host: "h".into(),
+                service: "ssh",
+            },
+            EngineEvent::LootRecorded {
+                path: "/p".into(),
+                bytes: 0,
+            },
+        ];
+        assert_eq!(samples.len(), 15, "every EngineEvent variant is covered");
+        for ev in &samples {
+            let parsed: serde_json::Value =
+                serde_json::from_str(&ev.to_jsonl()).expect("valid JSONL");
+            assert_eq!(parsed["event"], ev.kind(), "kind/tag drift on {ev:?}");
+        }
+    }
+}

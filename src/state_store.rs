@@ -1,0 +1,303 @@
+//! Core state store (PROJECT_PLAN §8.1 `core/state_store`, §8.8 layout).
+//!
+//! Owns the durable engine spine on disk: the **versioned** engine state
+//! (`state/engine_state.json` — arms snapshot, pause-reasons, counters) and
+//! the **redacted audit ring** (`logs/audit.jsonl`, §8.6 secrets hygiene:
+//! the logging path masks secret-like fields no matter what a producer
+//! emits). Manifests, bandit state, genes, loot and the potfile have their
+//! own stores ([`crate::manifest`], engine loot persistence, M2); this
+//! module is the §8.8 `state/` + `logs/` seam every consumer reads.
+//!
+//! Fail-closed rules: an unknown state schema version is an error, never
+//! silently interpreted; a missing state file is a first boot (`Ok(None)`),
+//! never a crash.
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::event_bus::EngineEvent;
+
+/// Schema version of `state/engine_state.json`. Bump on incompatible
+/// changes; loaders reject anything they don't know (§8.8 "versioned").
+pub const ENGINE_STATE_VERSION: u32 = 1;
+
+/// Default audit ring capacity (lines kept; oldest evicted).
+pub const DEFAULT_AUDIT_CAP: usize = 10_000;
+
+/// Versioned engine state snapshot (§8.8 `state/`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EngineState {
+    /// Schema version — must equal [`ENGINE_STATE_VERSION`] to load.
+    pub version: u32,
+    /// Sorted snapshot of the armed lever/action arms (ADR-0002 config).
+    pub arms: Vec<String>,
+    /// Why the decider parked work (M4 duty cycling fills this in).
+    pub pause_reason: Option<String>,
+    /// Epoch seconds of the last persisted update (injected clock).
+    pub updated_epoch_s: u64,
+    /// Pet XP earned so far (observability; reward ledger is the source
+    /// of truth for accrual — M2).
+    pub xp: i32,
+    /// Service credentials cracked so far.
+    pub cracked_count: usize,
+}
+
+/// Keys whose values are masked in the audit log (§8.6: no plaintext
+/// credentials on served surfaces or in logs). Matched case-insensitively
+/// as substrings.
+const SECRET_KEY_NEEDLES: &[&str] = &[
+    "password",
+    "passwd",
+    "secret",
+    "token",
+    "api_key",
+    "apikey",
+    "passphrase",
+    "private_key",
+    "credential",
+    "psk",
+];
+
+pub const REDACTED: &str = "***redacted***";
+
+/// Recursive redaction of secret-like fields (defence in depth: events
+/// shouldn't carry secrets, but the logging path must not leak them if one
+/// ever does).
+pub fn redact(value: &serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            for (k, v) in map {
+                let lower = k.to_lowercase();
+                if SECRET_KEY_NEEDLES.iter().any(|n| lower.contains(n)) {
+                    out.insert(k.clone(), serde_json::Value::String(REDACTED.into()));
+                } else {
+                    out.insert(k.clone(), redact(v));
+                }
+            }
+            serde_json::Value::Object(out)
+        }
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.iter().map(redact).collect())
+        }
+        other => other.clone(),
+    }
+}
+
+/// The §8.8 `state/` + `logs/` store rooted at a data directory
+/// (`/var/lib/wifikitty` on device, any temp dir in tests).
+#[derive(Debug, Clone)]
+pub struct StateStore {
+    root: PathBuf,
+    audit_cap: usize,
+}
+
+impl StateStore {
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self {
+            root: root.into(),
+            audit_cap: DEFAULT_AUDIT_CAP,
+        }
+    }
+
+    /// Test/demo constructor with a small ring (eviction contract).
+    pub fn with_audit_cap(root: impl Into<PathBuf>, audit_cap: usize) -> Self {
+        Self {
+            root: root.into(),
+            audit_cap: audit_cap.max(1),
+        }
+    }
+
+    pub fn state_path(&self) -> PathBuf {
+        self.root.join("state").join("engine_state.json")
+    }
+
+    pub fn audit_path(&self) -> PathBuf {
+        self.root.join("logs").join("audit.jsonl")
+    }
+
+    /// Persist the versioned engine state (§8.8 `state/`).
+    pub fn save_state(&self, state: &EngineState) -> Result<(), String> {
+        let path = self.state_path();
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("state dir: {e}"))?;
+        }
+        let json =
+            serde_json::to_string_pretty(state).map_err(|e| format!("state serialize: {e}"))?;
+        std::fs::write(&path, json + "\n").map_err(|e| format!("state write: {e}"))
+    }
+
+    /// Load the versioned engine state. `Ok(None)` = first boot (no file);
+    /// `Err` = corrupt JSON or unknown schema version — fail closed, never
+    /// guess (§8.8 versioned).
+    pub fn load_state(&self) -> Result<Option<EngineState>, String> {
+        let path = self.state_path();
+        if !path.exists() {
+            return Ok(None);
+        }
+        let raw = std::fs::read_to_string(&path).map_err(|e| format!("state read: {e}"))?;
+        let state: EngineState =
+            serde_json::from_str(&raw).map_err(|e| format!("state parse: {e}"))?;
+        if state.version != ENGINE_STATE_VERSION {
+            return Err(format!(
+                "unsupported engine state version {} (expected {})",
+                state.version, ENGINE_STATE_VERSION
+            ));
+        }
+        Ok(Some(state))
+    }
+
+    /// Append one event to the redacted audit ring (§8.8 `logs/`): oldest
+    /// lines are evicted past the cap, every line is valid redacted JSONL.
+    /// Per-event read-modify-write is fine at engine scale; batch writers
+    /// can replace it without changing the file contract.
+    pub fn audit(&self, event: &EngineEvent) -> Result<(), String> {
+        let path = self.audit_path();
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("logs dir: {e}"))?;
+        }
+        let mut lines: Vec<String> = if path.exists() {
+            std::fs::read_to_string(&path)
+                .map_err(|e| format!("audit read: {e}"))?
+                .lines()
+                .filter(|l| !l.is_empty())
+                .map(String::from)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let parsed: serde_json::Value =
+            serde_json::from_str(&event.to_jsonl()).map_err(|e| format!("audit serialize: {e}"))?;
+        lines.push(redact(&parsed).to_string());
+        if lines.len() > self.audit_cap {
+            let drain = lines.len() - self.audit_cap;
+            lines.drain(..drain);
+        }
+        std::fs::write(&path, lines.join("\n") + "\n").map_err(|e| format!("audit write: {e}"))
+    }
+
+    /// Audit-ring line count (durable, post-eviction).
+    pub fn audit_len(&self) -> Result<usize, String> {
+        let path = self.audit_path();
+        if !path.exists() {
+            return Ok(0);
+        }
+        let raw = std::fs::read_to_string(&path).map_err(|e| format!("audit read: {e}"))?;
+        Ok(raw.lines().filter(|l| !l.is_empty()).count())
+    }
+}
+
+/// Helper for callers that hold a store path but not a store (engine
+/// config carries the §8.8 root).
+pub fn store_at(root: &Path) -> StateStore {
+    StateStore::new(root.to_path_buf())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_root(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "wifikitty-state-test-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("temp root");
+        dir
+    }
+
+    fn sample_state() -> EngineState {
+        EngineState {
+            version: ENGINE_STATE_VERSION,
+            arms: vec!["assoc".into(), "deauth".into(), "join_attack".into()],
+            pause_reason: None,
+            updated_epoch_s: 1_700_000_000,
+            xp: 450,
+            cracked_count: 3,
+        }
+    }
+
+    /// §8.8 contract: versioned state round-trips exactly, and a missing
+    /// file is a first boot, not an error.
+    #[test]
+    fn versioned_state_roundtrip_and_first_boot() {
+        let root = temp_root("roundtrip");
+        let store = StateStore::new(&root);
+        // First boot: no state, no crash.
+        assert_eq!(store.load_state().expect("first boot"), None);
+        let state = sample_state();
+        store.save_state(&state).expect("save");
+        assert_eq!(store.load_state().expect("load").as_ref(), Some(&state));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Fail-closed contract: an unknown schema version is rejected, never
+    /// silently interpreted (§8.8 "versioned").
+    #[test]
+    fn unknown_state_version_rejected() {
+        let root = temp_root("version");
+        let store = StateStore::new(&root);
+        let mut state = sample_state();
+        state.version = ENGINE_STATE_VERSION + 99;
+        store.save_state(&state).expect("save");
+        let err = store
+            .load_state()
+            .expect_err("unknown version must fail closed");
+        assert!(err.contains("unsupported engine state version"), "{err}");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// §8.6 secrets hygiene: the logging path masks secret-like fields,
+    /// recursively, and leaves everything else untouched.
+    #[test]
+    fn redaction_masks_secret_like_fields() {
+        let value = serde_json::json!({
+            "event": "provision",
+            "wifi_password": "hunter2",
+            "crack_backend": {"api_key": "sk-abc", "url": "https://crack.example"},
+            "hosts": [{"psk": "s3cret", "ip": "10.0.0.52"}],
+            "bssid": "02:aa:bb:00:00:01"
+        });
+        let out = redact(&value);
+        assert_eq!(out["wifi_password"], REDACTED);
+        assert_eq!(out["crack_backend"]["api_key"], REDACTED);
+        assert_eq!(out["crack_backend"]["url"], "https://crack.example");
+        assert_eq!(out["hosts"][0]["psk"], REDACTED);
+        assert_eq!(out["hosts"][0]["ip"], "10.0.0.52");
+        assert_eq!(out["bssid"], "02:aa:bb:00:00:01");
+        // The serialized audit line carries no secret anywhere.
+        let line = out.to_string();
+        assert!(!line.contains("hunter2") && !line.contains("sk-abc") && !line.contains("s3cret"));
+    }
+
+    /// §8.8 audit-ring contract: durable JSONL, valid tagged events,
+    /// bounded by the ring cap (oldest evicted).
+    #[test]
+    fn audit_ring_is_durable_bounded_jsonl() {
+        let root = temp_root("ring");
+        let store = StateStore::with_audit_cap(&root, 3);
+        for i in 0..5 {
+            store
+                .audit(&EngineEvent::Scan { aps: i })
+                .expect("audit append");
+        }
+        assert_eq!(store.audit_len().expect("len"), 3, "ring evicts oldest");
+        let raw = std::fs::read_to_string(store.audit_path()).expect("read");
+        let lines: Vec<serde_json::Value> = raw
+            .lines()
+            .filter(|l| !l.is_empty())
+            .map(|l| serde_json::from_str(l).expect("valid JSONL"))
+            .collect();
+        // Oldest two evicted; surviving lines are the newest three.
+        assert_eq!(lines[0]["aps"], 2);
+        assert_eq!(lines[1]["aps"], 3);
+        assert_eq!(lines[2]["aps"], 4);
+        assert!(lines.iter().all(|v| v["event"] == "scan"));
+        std::fs::remove_dir_all(&root).ok();
+    }
+}
