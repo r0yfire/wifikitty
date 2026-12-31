@@ -129,6 +129,11 @@ pub enum EngineEvent {
         reason: String,
     },
     // --- post-join network attack pipeline (docs/bjorn-parity.md) ---
+    /// New-host detection (§8.4, Ragnar pattern): the known-IP set saw
+    /// an IP for the first time — event-driven re-attack trigger.
+    NewHostDetected {
+        ip: String,
+    },
     HostsDiscovered {
         hosts: usize,
     },
@@ -173,6 +178,7 @@ impl EngineEvent {
             EngineEvent::PortalActivated { .. } => "portal_activated",
             EngineEvent::Reprovisioned { .. } => "reprovisioned",
             EngineEvent::JoinGateBlocked { .. } => "join_gate_blocked",
+            EngineEvent::NewHostDetected { .. } => "new_host_detected",
             EngineEvent::HostsDiscovered { .. } => "hosts_discovered",
             EngineEvent::VulnFindings { .. } => "vuln_findings",
             EngineEvent::ServiceCracked { .. } => "service_cracked",
@@ -412,6 +418,9 @@ mod tests {
             EngineEvent::PortalActivated { reason: "r".into() },
             EngineEvent::Reprovisioned { ssid: "b".into() },
             EngineEvent::JoinGateBlocked { reason: "r".into() },
+            EngineEvent::NewHostDetected {
+                ip: "10.0.0.52".into(),
+            },
             EngineEvent::HostsDiscovered { hosts: 0 },
             EngineEvent::VulnFindings {
                 host: "h".into(),
@@ -426,7 +435,7 @@ mod tests {
                 bytes: 0,
             },
         ];
-        assert_eq!(samples.len(), 26, "every EngineEvent variant is covered");
+        assert_eq!(samples.len(), 27, "every EngineEvent variant is covered");
         for ev in &samples {
             let parsed: serde_json::Value =
                 serde_json::from_str(&ev.to_jsonl()).expect("valid JSONL");
