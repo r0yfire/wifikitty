@@ -20,7 +20,7 @@ the current work program, since M1's radio work needs the deferred Pi.
 
 | # | Bjorn capability (source) | wifikitty equivalent | Status / gap | Work item |
 |---|---|---|---|---|
-| 1 | WiFi-join gate: `is_wifi_connected()` blocks the orchestrator until joined (`Bjorn.py`) | Join-driver with portal fallback (M3, §8.4); sim models a "joined" precondition | Gap: no join-driver yet (radio deferred); sim precondition is implicit | M3 join-driver; until then sim emits `Joined {ssid}` events |
+| 1 | WiFi-join gate: `is_wifi_connected()` blocks the orchestrator until joined (`Bjorn.py`) | Join-driver seam (`src/join.rs`, fbd742f): `Orchestrator.join` gate (default not-joined, fail closed) + `JoinSupervisor` (strike budget → §8.6 captive-portal fallback → reprovision → auto-rejoin) + `JoinLedger` event-sourced fold | **Closed 2026-12-31** (fbd742f): unjoined epochs publish `JoinGateBlocked` and run nothing downstream; contract test `join_events_fold_into_engine_state_and_gate_the_loop` pins events→fold→gate→unblock; `wifikitty engine` demo runs through the seam | done — device-side STA/portal binding follows pi-final-acceptance |
 | 2 | Subnet scan: alive-host discovery + 40-port list, `scan_interval: 180` (`scanning.py`, config) | `network.discover_hosts` action + engine-scheduled rescan cadence (180 s default) | **Closed at policy level** (a8e6c30/ad78452); real ARP/ping sweep follows M3 drivers; port list becomes scan-profile config | done (loop level) |
 | 3 | Port-match gating: action fires only if its port is open on that row (`orchestrator.py` `action.port in ports`) | Dispatch gate has no port condition | Gap | Schema `ports` array + fail-closed port-condition gate in `dispatch::check` (request carries verified `open_ports`) |
 | 4 | Vuln scan: `nmap --script vuln -T2` every 900 s (`nmap_vuln_scanner.py`) | `attack.vuln_scan` (quick/deep budget tiers) + engine per-host 900 s schedule | **Closed at policy level** (a8e6c30/ad78452); real scanner backend follows M3 drivers | done (loop level) |
@@ -62,8 +62,10 @@ the current work program, since M1's radio work needs the deferred Pi.
 > **Status 2026-12-30:** steps 1–4 below landed (commits a8e6c30, a68f338,
 > ad78452) **plus** the orchestrator engine itself (`src/engine.rs`:
 > scheduled loop, skip-cracked targeting, loot/findings JSONL) and the
-> `wifikitty engine` CLI demo. What remains hardware-bound: real radio
-> join-driver, ARP discovery, and service-connector I/O behind the engine's
+> `wifikitty engine` CLI demo. **2026-12-31:** the join-driver seam landed
+> (`src/join.rs`, fbd742f — supervisor + portal fallback + join gate,
+> parity row 1 closed). What remains hardware-bound: device-side STA/portal
+> binding, ARP discovery, and service-connector I/O behind the engine's
 > injected inputs.
 
 Ordered, each independently shippable with host checks green:
@@ -95,8 +97,9 @@ Ordered, each independently shippable with host checks green:
    persistence, exercising every new denial path (port condition,
    blacklist, retry cooldown, per-target parent) plus XP flow.
 
-Out of M3-first scope (tracked, deferred): radio join-driver + ARP
-discovery on real hardware (Pi deferred by owner 2026-12-30), rdp/sql
+Out of M3-first scope (tracked, deferred): device-side STA/portal binding +
+real-hardware ARP discovery (Pi deferred by owner 2026-12-30; the host-side
+join-driver seam itself landed 2026-12-31, fbd742f), rdp/sql
 connectors (template exists after ftp/smb land), web/e-ink surfaces (M4/M5),
 LLM comment tier (M4).
 
