@@ -31,9 +31,12 @@ survive; every path is now parameterized via environment variables.
 ```sh
 zsh tools/pi/do_flash.sh        # 1. flash the SD (interactive sudo dd)
 zsh tools/pi/fix_bootfs.sh      # 2. boot partition: cloud-init user-data +
-                                #    dwc2 peripheral mode + sshd (idempotent)
-# ... insert SD, power the Zero W, wait for the usb0 gadget link ...
-zsh tools/pi/device_check.sh    # 3. wait for pi@10.0.0.2, verify OS/kernel/
+                                #    dwc2 peripheral + g_ether + sshd (idempotent)
+# ... insert SD, power the Zero W, wait ~1 min for boot ...
+sudo zsh tools/pi/set_host_ip.sh # 3. host-side static IP for the gadget link
+                                #    (macOS assigns none; the Pi side is
+                                #    static 10.0.0.2/24 with no DHCP server)
+zsh tools/pi/device_check.sh    # 4. wait for pi@10.0.0.2, verify OS/kernel/
                                 #    python, ship + run the binary on-device
 ```
 
@@ -49,13 +52,28 @@ raw-`dd` fallback); `post_flash.sh` is the gentler boot-partition preparer
 | `WFK_PI_DISK` | `/dev/disk2` | SD card device |
 | `WFK_PI_BOOTFS` | `/Volumes/bootfs` | Mounted boot partition |
 | `WFK_PI_HOST` | `10.0.0.2` | Device address over the usb0 gadget link |
+| `WFK_PI_HOST_SVC` | `Raspberry Pi USB Gadget` | macOS network service for the gadget interface |
+| `WFK_PI_HOST_IP` | `10.0.0.1` | Host-side address for the gadget link |
+| `WFK_PI_HOST_MASK` | `255.255.255.0` | Netmask for the gadget link |
 | `WFK_PI_SSH_KEY` | `~/.ssh/id_wifikitty_pi` | SSH identity |
 
 ## Status (2026-12-31)
 
-The acceptance SD was provisioned (trixie armhf, cloud-init user `pi`);
-**the dwc2 peripheral gadget does not yet enumerate (RNDIS)** — fixing
-that is the first open task of `pi-final-acceptance` (carry-forward
-`PROJECT_PLAN.md` §11 item 1). `userdata.yaml` forces the usb0 link
-(10.0.0.2/24 via NetworkManager) and key-only sshd; `fix_bootfs.sh`
-commented the image's stock `dr_mode=host` and forced `dr_mode=peripheral`.
+The acceptance SD was provisioned (trixie armhf, cloud-init user `pi`).
+
+**The dwc2 gadget now enumerates.** Root cause of the 2026-12-30/31
+non-enumeration: `cmdline.txt` lacked `modules-load=dwc2,g_ether` — the
+`dtoverlay=dwc2,dr_mode=peripheral` line alone loads the dwc2 *controller*
+but not the USB gadget *function* driver, and that append lived only in
+`post_flash.sh` while `fix_bootfs.sh` merely printed cmdline.txt.
+`fix_bootfs.sh` is now self-contained for the full gadget stack (e6f320e:
+overlay + `modules-load=dwc2,g_ether` + ssh enable file, idempotent,
+single-line-safe). Host-side proof: macOS enumerates **"Raspberry Pi USB
+Gadget"** and creates the RNDIS interface (`en8`, 100baseTX, RUNNING).
+
+Remaining for end-to-end (carry-forward §11 item 1): the host side needs
+a static IP in-subnet — `set_host_ip.sh` (interactive sudo; there is no
+DHCP server on the link) — and the Pi side must hold `10.0.0.2/24` on
+`usb0` (cloud-init `runcmd`; verify on the device with
+`ip -br addr show usb0`). Then `device_check.sh` closes the §11
+item 1/2 path with on-device `validate` + `sim` evidence.
