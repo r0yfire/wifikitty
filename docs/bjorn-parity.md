@@ -30,7 +30,7 @@ the current work program, since M1's radio work needs the deferred Pi.
 | 8 | Blacklists: MAC + IP scan/attack exclusions (`mac_scan_blacklist`, `ip_scan_blacklist`) | `ScopePolicy.deny_hosts` enforced at the dispatch gate + decaying BSSID (MAC) blacklist in the pre-scan gate (`prescan.rs`, durable across restarts) | **Closed for IP/host** (a8e6c30) **and MAC/BSSID** (0eb0c4a + e4e4d24) — the MAC side is better by design: strikes decay, no permanent grudges | done |
 | 9 | Exfiltration: `steal_files_{ftp,smb,ssh,rdp,telnet}` + `steal_data_sql`, configured names/extensions (`steal_file_names/extensions`) | `attack.exfil_file` gated by ANY credential crack (any-of `parents`, per target), arm `exfil` default-off + exfil execution seam (`src/loot.rs` `ExfilSource`/`execute_exfil`, c52a3be: injected source fetches, `max_bytes` cap enforced fail-closed — no silent clipping — blob + typed `stolen.jsonl` record under `loot/data_stolen/`; the engine loop runs through it, contract-pinned by `io_seams_feed_cracks_exfil_and_the_loot_taxonomy`) | **Closed at action/gate level** (ad78452) **and execution-seam level** (c52a3be); per-service file pickers follow real connectors (pi acceptance) | done (generic) |
 | 10 | Persistence: CSV outputs `scan_results, crackedpwd, data_stolen, vulnerabilities, zombies` (`data/output/`) | Typed manifests (`manifest.rs` + hashcat-22000 sidecars) + §8.8 layout (JSONL, not CSV): loot/findings writers, restart-durable capture-engine state/manifest/blacklist/audit-ring | Better by design; **Closed**: loot/findings JSONL writers (d59d9dd), durable manifests + sidecars (4460da6), restart-resumable capture engine with cumulative audit (e4e4d24), §8.8 loot taxonomy store + run report (`src/loot.rs` `LootStore`/`ReportDoc`, c52a3be: `data_stolen`/`findings`/`reports` + potfile typed append-only manifests; the engine demo self-checks taxonomy↔books agreement and report round-trip) | done |
-| 11 | Periodic commentary: themed random comments, 15–30 s delays (`comment.py`) | Pet comment ladder: LLM → on-device model → offline templates, "never silent" (§8.7, M4) | Deferred to M4 — and deliberately better (3-tier, never-silent) | M4 |
+| 11 | Periodic commentary: themed random comments, 15–30 s delays (`comment.py`) | Pet comment ladder: LLM → on-device model → offline templates, "never silent" (§8.7, M4) — `src/comment.rs` (4e4bfa4): `CommentBackend` flavor-only trait + deterministic themed `TemplateBackend` floor (never silent, no RNG) + `Narrator` ladder resolver with default-off charm arms (`comment_llm`/`comment_on_device`, ADR-0002), Pi-class fail-closed gating, battery rate window; `CommentPosted` spine event (audibly alive, auditable); state-neutrality contract-pinned (`comment_layer_never_changes_pet_or_engine_state` — an arbitrarily-worded armed LLM leaves pet mood/coins/state bit-identical: the LLM never decides, proven at the seam) | **Closed at seam level** (4e4bfa4) — deliberately better (3-tier, never-silent, LLM-never-decides proven); on-device model + offloaded-API transport bindings follow with the device (pi acceptance/M5) | done |
 | 12 | Web UI + e-paper status (index/loot/netkb/network/credentials pages, epd display) | M5 web/maintenance UI + M4 e-ink face service; identity-only webhooks, redaction (§8.6) | Deferred — better by design (hygiene rules) | M4/M5 |
 | 13 | Manual mode toggle (`manual_mode` config) | Everything is dispatch-gated; provisioning presets ("passive only"/"home lab"/"field day") (§8.6) | Better by design | M5 portal/presets |
 
@@ -78,7 +78,15 @@ the current work program, since M1's radio work needs the deferred Pi.
 > pausing the armed sweep audibly mid-run and a due-rescan epoch after
 > it; every step is a built-in self-check (join order, scoped discovery
 > events, pause-before-crack ordering, books↔taxonomy↔ledger↔audit
-> agreement, report round-trip). What remains hardware-bound: the
+> agreement, report round-trip). **M4 personality layer landed
+> host-side** (1d98590 + 4e4bfa4): §8.7 mood ladder + NeuroVulture
+> hysteresis + coin economy (`src/pet.rs`, `MoodChanged` spine event,
+> §8.8 versioned pet-state persistence) and the three-tier comment
+> ladder (`src/comment.rs`, `CommentPosted` — never-silent template
+> floor, default-off charm arms, LLM-never-decides proven at the seam);
+> parity row 11 closed at seam level. The e-ink face service + 48h
+> unattended duty demo follow (m4-eink-face / m4-duty-demo). What
+> remains hardware-bound: the
 > device-side bindings themselves (STA/portal, ARP/scan/probe, service
 > connectors, file fetches) — the engine consumes them through the
 > injected seams.
