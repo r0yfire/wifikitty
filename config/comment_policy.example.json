@@ -1,0 +1,4 @@
+{
+  "comment": "Example comment policy for the §8.7 comment ladder (ADR-0005 decision 4). The offloaded-LLM rung is rate-limited for battery; template tiers need no policy. Matches the src/comment.rs defaults.",
+  "llm_min_interval_s": 30
+}

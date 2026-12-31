@@ -164,6 +164,15 @@ pub enum EngineEvent {
         to: crate::pet::Mood,
         reason: String,
     },
+    /// A comment was posted (§8.7/§9-M4): the duty loop publishes every
+    /// narration — template or model tier (ADR-0005 decision 4) — so
+    /// the pet is audibly alive, never silent. Flavor only: the event
+    /// carries text + tier, and nothing downstream reads it as a
+    /// decision.
+    CommentPosted {
+        tier: crate::comment::CommentTier,
+        text: String,
+    },
 }
 
 impl EngineEvent {
@@ -200,6 +209,7 @@ impl EngineEvent {
             EngineEvent::ServiceCracked { .. } => "service_cracked",
             EngineEvent::LootRecorded { .. } => "loot_recorded",
             EngineEvent::MoodChanged { .. } => "mood_changed",
+            EngineEvent::CommentPosted { .. } => "comment_posted",
         }
     }
 
@@ -457,8 +467,12 @@ mod tests {
                 to: crate::pet::Mood::Excited,
                 reason: "r".into(),
             },
+            EngineEvent::CommentPosted {
+                tier: crate::comment::CommentTier::Templates,
+                text: "t".into(),
+            },
         ];
-        assert_eq!(samples.len(), 29, "every EngineEvent variant is covered");
+        assert_eq!(samples.len(), 30, "every EngineEvent variant is covered");
         for ev in &samples {
             let parsed: serde_json::Value =
                 serde_json::from_str(&ev.to_jsonl()).expect("valid JSONL");
