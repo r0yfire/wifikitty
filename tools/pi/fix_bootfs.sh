@@ -7,11 +7,21 @@
 # NOT the USB gadget function driver (a missing modules-load=dwc2,g_ether
 # in cmdline.txt is exactly why the gadget failed to enumerate on
 # 2026-12-31). Idempotent. Re-ejects when done.
-# Env: WFK_PI_BOOTFS (default /Volumes/bootfs), WFK_PI_DISK (default /dev/disk2).
+# Env: WFK_PI_BOOTFS (default /Volumes/bootfs), WFK_PI_DISK (default /dev/disk2),
+# WFK_GADGET_DEV_MAC / WFK_GADGET_HOST_MAC (stable gadget MACs, see 2b).
 set -u
 SCRIPT_DIR=${0:A:h}
 B=${WFK_PI_BOOTFS:-/Volumes/bootfs}
 DISK=${WFK_PI_DISK:-/dev/disk2}
+# Stable gadget MACs (see 2b): g_ether draws random MACs per boot without
+# parameters; macOS would then see a new USB device (new enX) every reboot
+# and the saved network-service config would detach. Kernel cmdline params
+# are the only mechanism that applies to cmdline's modules-load (which
+# bypasses /etc/modprobe.d — that is userspace kmod only); userdata.yaml
+# mirrors the same values into /etc/modprobe.d/g_ether.conf for userspace
+# reloads (pwnagotchi ships that file for the same reason).
+WFK_GADGET_DEV_MAC=${WFK_GADGET_DEV_MAC:-02:00:00:00:00:02}
+WFK_GADGET_HOST_MAC=${WFK_GADGET_HOST_MAC:-02:00:00:00:00:01}
 if [ ! -d "$B" ]; then diskutil mount ${DISK}s1 || { echo "ERROR: mount failed"; exit 1; }; fi
 echo "== before: user-data head"; head -3 "$B/user-data" 2>/dev/null
 echo "== before: dwc2 lines"; grep -n "dwc2" "$B/config.txt"
@@ -28,13 +38,20 @@ if ! grep -qE "^dtoverlay=dwc2,dr_mode=peripheral" "$B/config.txt"; then
   echo "config.txt: appended dr_mode=peripheral"
 fi
 # 2b) load the gadget FUNCTION driver at boot — the overlay alone does not
-# (this was the 2026-12-31 enumeration failure); cmdline.txt stays one line.
+# (this was the 2026-12-31 enumeration failure) — and pin the stable gadget
+# MACs via kernel params; cmdline.txt stays one line.
 LINE=$(cat "$B/cmdline.txt")
 case "$LINE" in
   *modules-load=dwc2,g_ether*) echo "cmdline.txt: modules-load already present" ;;
-  *) printf '%s modules-load=dwc2,g_ether\n' "$LINE" > "$B/cmdline.txt"
-     echo "cmdline.txt: appended modules-load=dwc2,g_ether" ;;
+  *) LINE="$LINE modules-load=dwc2,g_ether"
+     echo "cmdline.txt: appending modules-load=dwc2,g_ether" ;;
 esac
+case "$LINE" in
+  *g_ether.dev_addr=*) echo "cmdline.txt: gadget MAC params already present" ;;
+  *) LINE="$LINE g_ether.dev_addr=$WFK_GADGET_DEV_MAC g_ether.host_addr=$WFK_GADGET_HOST_MAC"
+     echo "cmdline.txt: appending gadget MAC params" ;;
+esac
+printf '%s\n' "$LINE" > "$B/cmdline.txt"
 [ "$(wc -l < "$B/cmdline.txt")" -le 1 ] && echo "cmdline.txt: single-line OK" || { echo "ERROR: cmdline.txt multiline"; exit 1; }
 # 2c) enable sshd on first boot (belt-and-braces with the cloud-init runcmd)
 [ -f "$B/ssh" ] && echo "ssh: present" || { : > "$B/ssh"; echo "ssh: created"; }

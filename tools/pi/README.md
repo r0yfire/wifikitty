@@ -71,9 +71,35 @@ overlay + `modules-load=dwc2,g_ether` + ssh enable file, idempotent,
 single-line-safe). Host-side proof: macOS enumerates **"Raspberry Pi USB
 Gadget"** and creates the RNDIS interface (`en8`, 100baseTX, RUNNING).
 
-Remaining for end-to-end (carry-forward §11 item 1): the host side needs
-a static IP in-subnet — `set_host_ip.sh` (interactive sudo; there is no
-DHCP server on the link) — and the Pi side must hold `10.0.0.2/24` on
-`usb0` (cloud-init `runcmd`; verify on the device with
-`ip -br addr show usb0`). Then `device_check.sh` closes the §11
-item 1/2 path with on-device `validate` + `sim` evidence.
+Host side is configured (2026-12-31): `set_host_ip.sh` force-applies the
+address — `networksetup -setmanual` alone persisted the config without
+applying it (`en8` stayed addressless/`inactive` until `ifconfig … up`,
+e132544). The Pi side never configured `usb0` (the gadget enumerated,
+but no ARP response): cloud-init's `runcmd` is once-per-instance and the
+first acceptance boot evidently did not run it against the wifikitty
+user-data.
+
+`userdata.yaml` is therefore hardened and aligned with the pwnagotchi
+production setup (references comparison, 2026-12-31):
+
+- the provision script waits for `usb0` (g_ether can bind after
+  cloud-init), creates/updates the NM profile idempotently, activates
+  it, installs an every-boot oneshot (`wifikitty-gadget.service`),
+  enables sshd, and stamps `/boot/firmware/WIKIFITY-PROVISIONED` so the
+  HOST can verify from macOS without ssh (full log:
+  `/var/log/wifikitty-provision.log`);
+- gadget MACs are pinned (`g_ether.dev_addr/host_addr` kernel cmdline
+  params + `/etc/modprobe.d/g_ether.conf` mirror): g_ether draws random
+  MACs per boot otherwise, and macOS would see a new USB device every
+  reboot;
+- pwnagotchi's unit-address convention (`10.0.0.2`) matches ours; their
+  `rpi: enable_usb_gadget` cloud-init module is deliberately NOT used —
+  `fix_bootfs.sh` owns the boot side (proven: the gadget enumerated),
+  and a duplicate `dtoverlay=dwc2` is a risk.
+
+Deterministic path from here: one more flash cycle —
+`do_flash.sh` → `fix_bootfs.sh` → boot → `set_host_ip.sh` →
+`device_check.sh`. Gotcha: after the MAC change macOS may keep a stale
+"Raspberry Pi USB Gadget" network service from the random-MAC device —
+if `set_host_ip.sh` targets the wrong interface, remove the stale entry
+(System Settings → Network) and re-run.

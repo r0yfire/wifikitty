@@ -10,8 +10,88 @@ users:
     ssh_authorized_keys:
       - ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKfSlYfQBJwIg0gZ90slqic+rnA6rfZNs9uzT58RrfUM wifikitty-pi-dev
 ssh_pwauth: false
+# Hardened provisioning (2026-12-31). The first acceptance boot showed the
+# gadget enumerating on the host but usb0 never configured: cloud-init
+# runcmd is once-per-instance and the old inline commands were fragile
+# (`nmcli dev set` is runtime-only; `nmcli con up` fails outright when
+# g_ether binds after cloud-init ran — which it did, because that boot
+# lacked modules-load=dwc2,g_ether). The provision script below waits for
+# usb0, creates/updates the NM profile idempotently, activates it,
+# installs an every-boot oneshot (wifikitty-gadget.service), enables
+# sshd, and stamps /boot/firmware/WIKIFITY-PROVISIONED so the HOST can
+# verify provisioning from macOS without ssh. Full log on the device:
+# /var/log/wifikitty-provision.log
+write_files:
+  - path: /usr/local/sbin/wifikitty-provision.sh
+    permissions: '0755'
+    content: |
+      #!/bin/sh
+      set -x
+      exec >/var/log/wifikitty-provision.log 2>&1
+
+      # idempotent helper: ensure usb0 is managed and the gadget connection is up
+      cat > /usr/local/sbin/wifikitty-gadget-up.sh <<'EOS'
+      #!/bin/sh
+      nmcli device set usb0 managed yes 2>/dev/null || true
+      nmcli connection up gadget ifname usb0 2>/dev/null || true
+      EOS
+      chmod 0755 /usr/local/sbin/wifikitty-gadget-up.sh
+
+      # wait for the gadget netdev (g_ether may bind after cloud-init runs)
+      i=0
+      while [ "$i" -lt 60 ]; do
+        [ -e /sys/class/net/usb0 ] && break
+        i=$((i+1)); sleep 1
+      done
+      [ -e /sys/class/net/usb0 ] || echo "WARN: usb0 never appeared within 60s"
+
+      # idempotent profile + activation
+      nmcli connection modify gadget ipv4.method manual ipv4.addresses 10.0.0.2/24 ipv6.method link-local connection.autoconnect yes 2>/dev/null \
+        || nmcli connection add type ethernet ifname usb0 con-name gadget ipv4.method manual ipv4.addresses 10.0.0.2/24 ipv6.method link-local
+      /usr/local/sbin/wifikitty-gadget-up.sh
+      sleep 2
+      ip -br addr show usb0
+
+      # every-boot determinism: re-assert the connection at boot
+      cat > /etc/systemd/system/wifikitty-gadget.service <<'EOS'
+      [Unit]
+      Description=wifikitty: ensure usb0 gadget connection is up
+      After=NetworkManager.service
+
+      [Service]
+      Type=oneshot
+      ExecStart=/usr/local/sbin/wifikitty-gadget-up.sh
+      RemainAfterExit=yes
+
+      [Install]
+      WantedBy=multi-user.target
+      EOS
+      systemctl daemon-reload
+      systemctl enable wifikitty-gadget.service
+
+      # sshd
+      systemctl enable --now ssh
+
+      # stamp the FAT boot partition so the HOST can verify from macOS (best effort)
+      sleep 2
+      {
+        date -Is
+        uname -a
+        ip -br addr show usb0 2>&1
+        nmcli -t -f DEVICE,STATE,CONNECTION device 2>&1
+      } > /boot/firmware/WIKIFITY-PROVISIONED 2>&1 || true
+      echo PROVISION-DONE
+  # Stable gadget MACs, pinned kernel-side by fix_bootfs.sh (cmdline params)
+  # and mirrored here for userspace module reloads. Without fixed MACs
+  # g_ether draws random addresses every boot, so macOS sees a new USB
+  # device each reboot (new enX; the saved network-service config
+  # detaches). pwnagotchi ships /etc/modprobe.d/g_ether.conf for the same
+  # reason (references comparison, 2026-12-31). Locally-administered
+  # unicast on the private gadget link — change the pair if two gadgets
+  # are ever attached to one host.
+  - path: /etc/modprobe.d/g_ether.conf
+    permissions: '0644'
+    content: |
+      options g_ether dev_addr=02:00:00:00:00:02 host_addr=02:00:00:00:00:01
 runcmd:
-  - nmcli dev set usb0 managed yes
-  - nmcli con add type ethernet ifname usb0 con-name gadget ipv4.method manual ipv4.addresses 10.0.0.2/24 ipv6.method link-local
-  - nmcli con up gadget
-  - systemctl enable --now ssh
+  - /usr/local/sbin/wifikitty-provision.sh
