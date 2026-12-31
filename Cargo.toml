@@ -1,6 +1,6 @@
 [package]
 name = "wifikitty"
-version = "0.0.1"
+version = "0.1.0-rc.1"
 edition = "2021"
 description = "Autonomous Wi-Fi security pet - headless engine core (M0 skeleton)"
 license = "MIT"
