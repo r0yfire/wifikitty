@@ -87,6 +87,28 @@ port name. Also: do NOT toggle the network service (disable/enable) to
 (no carrier until the device was power-cycled); `set_host_ip.sh`'s
 ifconfig force-apply is the supported refresh.
 
+### Troubleshooting: gadget does not re-enumerate after a power cycle
+
+Observed 2026-12-31: after the service-toggle incident above, a
+power-cycle left the Pi absent from the USB bus for 15+ minutes (bus
+level, not just the network layer). Discriminators, in order:
+
+- **Pi LEDs**: red PWR lit = power present; green ACT blinking =
+  booting (erratic blinking right after an unclean pull can be ext4
+  journal recovery — allow 5–10 min). No LED life = power/cable/port.
+- **Different Mac USB port** (direct, no hub): a specific port can stay
+  wedged after interface trouble while the rest of the bus keeps
+  working.
+- **Hot-plugged HATs**: a HAT added while powered can drag a rail down
+  — remove it and power-cycle to isolate.
+- **Deterministic fallback**: re-flash (`do_flash.sh` →
+  `fix_bootfs.sh`) — the hardened provisioning rebuilds the device from
+  a bare image (proven 2026-12-31). Needs the owner's interactive
+  Terminal (`sudo dd`).
+- **Definitive diagnosis without USB**: the GPIO serial console
+  (`console=serial0,115200` is already in cmdline.txt) + a 3.3 V USB-TTL
+  adapter shows boot/panic/gadget-binding directly.
+
 ## Status (2026-12-31)
 
 The acceptance SD was provisioned (trixie armhf, cloud-init user `pi`).
