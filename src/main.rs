@@ -7,6 +7,9 @@
 //!                      submit → crack (local fake backend) → reward →
 //!                      measurable strategy shift; pet XP self-checked (§9-M2)
 //! `wifikitty engine`   run the orchestrator loop over the fake network
+//! `wifikitty lab`      §9-M3 exit: the unattended autonomous hunt —
+//!                      join → discover → crack → exfil → report, with
+//!                      battery-aware retry demonstrated mid-run
 //! `wifikitty validate` load + validate the generated action catalog
 //! `wifikitty help`     usage
 
@@ -16,11 +19,12 @@ use std::sync::{Arc, Mutex};
 use wifikitty::capture_engine::{CaptureConfig, CaptureEngine};
 use wifikitty::catalog::Catalog;
 use wifikitty::crack_sync::{ClosureBackend, CrackSyncPipeline, ManualBackend};
+use wifikitty::discovery::Discovery;
 use wifikitty::dispatch::{RetryPolicy, ScopePolicy};
 use wifikitty::engine::{EngineConfig, EngineIo, Orchestrator, DEFAULT_SCAN_INTERVAL_S};
 use wifikitty::event_bus::{EngineEvent, EventBus};
 use wifikitty::join::{JoinLedger, JoinSupervisor};
-use wifikitty::loot::{LootStore, PowerState, ReportDoc};
+use wifikitty::loot::{CrackedRecord, LootStore, PowerState, ReportDoc, StolenRecord};
 use wifikitty::manifest::ManifestState;
 use wifikitty::rewards::{RewardLedger, XP_PER_CRACK};
 use wifikitty::sim::{self, FakeRadioDriver};
@@ -187,8 +191,11 @@ fn cmd_engine() -> ExitCode {
         eprintln!("engine failed: join gate never opened (fold disagrees)");
         return ExitCode::FAILURE;
     }
-    // Three joined epochs: full sweep, idle tick (intervals not due →
-    // cooldown / skip-cracked behavior), then a due rescan.
+    // Three joined epochs: full sweep, then two idle ticks (intervals
+    // not due → cooldown / skip-cracked behavior; the first joined epoch
+    // was t0+1, so the 180 s rescan comes due one second after the
+    // third — the due-rescan cadence itself is pinned by the engine's
+    // cargo tests).
     for now in [t0 + 1, t0 + 2, t0 + DEFAULT_SCAN_INTERVAL_S] {
         if let Err(e) = orch.step(&catalog, &arms, &scope, &retry, &cfg, now, &io, &mut bus) {
             eprintln!("engine failed: {e}");
@@ -317,6 +324,356 @@ fn cmd_engine() -> ExitCode {
     }
     eprintln!(
         "engine ok: cracked={} loot={} findings={} xp={}",
+        orch.cracked.len(),
+        orch.loot.len(),
+        orch.findings.len(),
+        orch.xp
+    );
+    ExitCode::SUCCESS
+}
+
+/// §9-M3 host-side exit demo: the unattended autonomous hunt — one run,
+/// zero interaction: join (supervisor + event-sourced fold) → discover
+/// (ARP-first sweep + service identify through the discovery connector
+/// seam, bridged into the loop's network view) → crack (gated,
+/// watchdog-wrapped connector attempts) → exfil (cap-enforced, §8.8
+/// taxonomy) → report, with battery-aware retry demonstrated mid-run:
+/// a critical-battery epoch pauses the armed sweep audibly while
+/// discovery/identify/vuln still run and no credential is spent, and
+/// the AC epoch that follows cracks and exfils freely. Every
+/// self-check below is exit evidence; any mismatch fails the run.
+fn cmd_lab() -> ExitCode {
+    let fail = |msg: String| -> ExitCode {
+        eprintln!("lab failed: {msg}");
+        ExitCode::FAILURE
+    };
+    let catalog = match Catalog::load_generated() {
+        Ok(c) => c,
+        Err(e) => return fail(format!("catalog invalid: {e}")),
+    };
+    // §8.8 layout under one data root: loot/ + potfile/ + state/ + logs/.
+    let root = std::path::PathBuf::from("target/lab-demo");
+    // Demo sandbox: the run is deterministic and idempotent (the engine
+    // itself treats the root as durable state — the reset is the demo's,
+    // not the engine's; durability is proven by the audit/state checks).
+    let _ = std::fs::remove_dir_all(&root);
+    let cfg = EngineConfig {
+        loot_dir: Some(root.join("loot")),
+        state_dir: Some(root.clone()),
+        ..EngineConfig::default()
+    };
+    let scope = ScopePolicy {
+        deny_hosts: vec!["10.0.0.9".into()],
+        ..ScopePolicy::default()
+    };
+    let arms = sim::parity_arms();
+    let retry = RetryPolicy::default();
+    let t0 = sim::DEMO_NOW_EPOCH_S;
+
+    // The spine: typed events out; the reward/pet ledger rides along as a
+    // pure observer (§8.1) and is self-checked against the engine's books.
+    let mut bus = EventBus::new();
+    let ledger = Arc::new(Mutex::new(RewardLedger::default()));
+    {
+        let sink = ledger.clone();
+        bus.subscribe(move |event: &EngineEvent| {
+            sink.lock()
+                .expect("ledger")
+                .consume(event, sim::DEMO_NOW_EPOCH_S);
+        });
+    }
+    // Join-driver seam (§8.4/§8.6): the supervisor drives the STA link
+    // through the injected network view; the JoinLedger folds its events
+    // into the gate state the orchestrator consults (parity row 1).
+    let mut joiner = JoinSupervisor::new();
+    joiner.provision(sim::DEMO_JOIN_SSID);
+    let mut join_view = sim::DemoJoinView::new();
+    let join_ledger = Arc::new(Mutex::new(JoinLedger::default()));
+    {
+        let sink = join_ledger.clone();
+        bus.subscribe(move |event: &EngineEvent| {
+            sink.lock().expect("join ledger").consume(event);
+        });
+    }
+
+    // The real-I/O seam bundle (m3 wiring): the device binds real
+    // ARP/scan/probe, service-connector and file-fetch implementations
+    // behind these same traits; the sim fakes stand in on the host, and
+    // the contracts (watchdog budgets, fail-closed errors, cap
+    // enforcement, taxonomy layout) are identical (§7 seam discipline).
+    let connector: Arc<Mutex<dyn wifikitty::attack::ServiceConnector>> =
+        Arc::new(Mutex::new(sim::DemoConnector));
+    let exfil_source = sim::DemoExfilSource;
+    let loot_store = LootStore::new(root.clone());
+
+    let mut orch = Orchestrator::new(); // default: not joined (fail closed)
+
+    // Phase 0 — the link is down: the join gate blocks the epoch
+    // (auditable, never silent); no network view exists yet.
+    let no_hosts: Vec<sim::FakeHost> = Vec::new();
+    let io0 = EngineIo {
+        hosts: &no_hosts,
+        connector: &connector,
+        exfil_source: &exfil_source,
+        store: &loot_store,
+        power: PowerState::OnAc,
+    };
+    if let Err(e) = orch.step(&catalog, &arms, &scope, &retry, &cfg, t0, &io0, &mut bus) {
+        return fail(format!("epoch {t0}: {e}"));
+    }
+
+    // Phase 1 — autonomous join: the supervisor drives the STA link and
+    // the fold turns its events into the gate state.
+    if let Err(e) = joiner.sync(&mut join_view, &mut bus) {
+        return fail(format!("join supervisor: {e}"));
+    }
+    orch.join = join_ledger.lock().expect("join ledger").state().clone();
+    if !orch.join.is_joined() {
+        return fail("join gate never opened (fold disagrees)".into());
+    }
+
+    // Phase 2 — discovery connector: ARP-first sweep (CIDR-scoped,
+    // new-host events) + per-host identify (verified ports, probed
+    // services), bridged into the loop's network view via
+    // `DiscoveredHost::to_engine_host` — the pipeline attacks from
+    // connector output alone.
+    let mut discovery = Discovery::new();
+    let mut net = sim::DemoDiscoveryView::new();
+    let discovered = match discovery.sweep(&mut net, &cfg.cidr, 64, &mut bus) {
+        Ok(d) => d,
+        Err(e) => return fail(format!("discovery sweep: {e}")),
+    };
+    let mut hosts: Vec<sim::FakeHost> = Vec::new();
+    for d in &discovered {
+        let id = match discovery.identify(&mut net, &d.ip, 64) {
+            Ok(id) => id,
+            Err(e) => return fail(format!("identify {}: {e}", d.ip)),
+        };
+        hosts.push(id.to_engine_host(0)); // vulns are vuln_scan's book
+    }
+
+    // Phase 3 — critical battery: the armed sweep pauses audibly while
+    // discovery/identify/vuln still run; no credential is spent.
+    let io_crit = EngineIo {
+        hosts: &hosts,
+        connector: &connector,
+        exfil_source: &exfil_source,
+        store: &loot_store,
+        power: PowerState::Battery { pct: 4 },
+    };
+    if let Err(e) = orch.step(
+        &catalog,
+        &arms,
+        &scope,
+        &retry,
+        &cfg,
+        t0 + 1,
+        &io_crit,
+        &mut bus,
+    ) {
+        return fail(format!("epoch {}: {e}", t0 + 1));
+    }
+    if !orch.cracked.is_empty() || root.join("potfile/crackedpwd.jsonl").exists() {
+        return fail("critical battery spent a credential".into());
+    }
+
+    // Phase 4 — AC power: the sweep runs. Gated, watchdog-wrapped
+    // attempts crack; cap-enforced exfil fills the §8.8 taxonomy. The
+    // final epoch is the *due* rescan (first joined epoch was t0+1, so
+    // the 180 s cadence lands at t0+181): skip-cracked + retry-cooldown
+    // behavior with no new credentials spent.
+    let io_ac = EngineIo {
+        hosts: &hosts,
+        connector: &connector,
+        exfil_source: &exfil_source,
+        store: &loot_store,
+        power: PowerState::OnAc,
+    };
+    for now in [t0 + 2, t0 + 1 + DEFAULT_SCAN_INTERVAL_S] {
+        if let Err(e) = orch.step(&catalog, &arms, &scope, &retry, &cfg, now, &io_ac, &mut bus) {
+            return fail(format!("epoch {now}: {e}"));
+        }
+    }
+
+    // stdout JSONL surface: the run's event stream, in order.
+    for event in bus.events() {
+        let line = serde_json::to_string(event).expect("event serialization");
+        println!("{line}");
+    }
+
+    // --- Self-checks: the §9-M3 exit evidence, all in one run. ---
+    let kinds: Vec<&str> = bus.events().iter().map(|e| e.kind()).collect();
+    let count = |k: &str| kinds.iter().filter(|x| **x == k).count();
+
+    // Join: blocked exactly once (the unjoined epoch), honest order.
+    let blocked = count("join_gate_blocked");
+    let started = kinds.iter().position(|k| *k == "join_started");
+    let succeeded = kinds.iter().position(|k| *k == "join_succeeded");
+    if blocked != 1 || !matches!((started, succeeded), (Some(a), Some(b)) if a < b) {
+        return fail(format!(
+            "join gate/event sequence wrong (blocked={blocked}, started={started:?}, succeeded={succeeded:?})"
+        ));
+    }
+
+    // Discovery: connector output drove the run — new hosts are events,
+    // the view entered the loop twice (initial + due rescan), and the
+    // out-of-scope subnet never touched the spine.
+    if count("new_host_detected") != 4 || count("hosts_discovered") != 2 {
+        return fail(format!(
+            "discovery events wrong (new={} discovered={})",
+            count("new_host_detected"),
+            count("hosts_discovered")
+        ));
+    }
+    if bus
+        .events()
+        .iter()
+        .any(|e| e.to_jsonl().contains("192.168.1.5"))
+    {
+        return fail("out-of-scope host reached the event spine".into());
+    }
+
+    // Battery: the sweep paused exactly once, before any crack; the AC
+    // epochs after it cracked and exfilled freely.
+    let paused = kinds.iter().position(|k| *k == "attack_sweep_paused");
+    let first_crack = kinds.iter().position(|k| *k == "service_cracked");
+    if count("attack_sweep_paused") != 1
+        || !matches!((paused, first_crack), (Some(p), Some(c)) if p < c)
+    {
+        return fail(format!(
+            "battery pause wrong (paused={paused:?}, first_crack={first_crack:?})"
+        ));
+    }
+
+    // Books: the demo network yields exactly its scripted credentials.
+    if orch.cracked.len() != 3 || orch.xp != 450 || orch.loot.len() != 3 || orch.findings.len() != 3
+    {
+        return fail(format!(
+            "books wrong (cracked={} loot={} findings={} xp={})",
+            orch.cracked.len(),
+            orch.loot.len(),
+            orch.findings.len(),
+            orch.xp
+        ));
+    }
+
+    // Reward consumer agrees with the engine's books.
+    let ledger = ledger.lock().expect("ledger");
+    if ledger.xp != orch.xp || ledger.kill_feed.len() != orch.cracked.len() {
+        return fail(format!(
+            "reward ledger out of sync (xp {} vs {}, feed {} vs {})",
+            ledger.xp,
+            orch.xp,
+            ledger.kill_feed.len(),
+            orch.cracked.len()
+        ));
+    }
+    drop(ledger);
+
+    // §8.8 taxonomy on disk agrees with the books — credentials in the
+    // potfile only (§8.6) — and every loot record has its blob.
+    let pot: Vec<CrackedRecord> =
+        match std::fs::read_to_string(root.join("potfile/crackedpwd.jsonl")) {
+            Ok(raw) => raw
+                .lines()
+                .filter(|l| !l.is_empty())
+                .map(|l| serde_json::from_str(l).expect("typed potfile"))
+                .collect(),
+            Err(e) => return fail(format!("potfile: {e}")),
+        };
+    let stolen: Vec<StolenRecord> =
+        match std::fs::read_to_string(root.join("loot/data_stolen/stolen.jsonl")) {
+            Ok(raw) => raw
+                .lines()
+                .filter(|l| !l.is_empty())
+                .map(|l| serde_json::from_str(l).expect("typed manifest"))
+                .collect(),
+            Err(e) => return fail(format!("stolen manifest: {e}")),
+        };
+    if pot.len() != orch.cracked.len()
+        || pot
+            .iter()
+            .any(|r| r.user.is_empty() || r.password.is_empty())
+    {
+        return fail(format!(
+            "potfile out of sync ({} lines vs {} cracks)",
+            pot.len(),
+            orch.cracked.len()
+        ));
+    }
+    if stolen.len() != orch.loot.len() || stolen.iter().any(|r| r.bytes != 64) {
+        return fail(format!(
+            "stolen manifest out of sync ({} lines vs {} loot)",
+            stolen.len(),
+            orch.loot.len()
+        ));
+    }
+    let blobs = std::fs::read_dir(root.join("loot/data_stolen"))
+        .map(|rd| {
+            rd.filter_map(|e| e.ok())
+                .filter(|e| e.path().extension().is_some_and(|x| x == "bin"))
+                .count()
+        })
+        .unwrap_or(0);
+    if blobs != orch.loot.len() {
+        return fail(format!("blobs missing ({blobs} vs {})", orch.loot.len()));
+    }
+
+    // Durable state + audit ring: the versioned state matches the books
+    // and the ring holds this run's events, byte-identical.
+    let store = store_at(&root);
+    match store.load_state() {
+        Ok(Some(state)) if state.xp == orch.xp => {}
+        Ok(other) => return fail(format!("persisted state missing or stale: {other:?}")),
+        Err(e) => return fail(format!("state store: {e}")),
+    }
+    match store.audit_len() {
+        Err(e) => return fail(format!("audit ring: {e}")),
+        Ok(n) if n != bus.events().len() => {
+            return fail(format!(
+                "audit ring length {n} != {} events",
+                bus.events().len()
+            ))
+        }
+        _ => {}
+    }
+    let raw = std::fs::read_to_string(store.audit_path()).expect("audit file");
+    let lines: Vec<serde_json::Value> = raw
+        .lines()
+        .filter(|l| !l.is_empty())
+        .map(|l| serde_json::from_str(l).expect("valid audit JSONL"))
+        .collect();
+    for (event, line) in bus.events().iter().zip(&lines) {
+        let expected = serde_json::to_value(event).expect("event serialization");
+        if *line != expected {
+            return fail(format!("audit mismatch: {line} != {expected}"));
+        }
+    }
+
+    // The run report (§9-M3 artifact) round-trips typed from the books.
+    let doc = ReportDoc {
+        generated_epoch_s: t0 + 1 + DEFAULT_SCAN_INTERVAL_S,
+        hosts_discovered: hosts.len(),
+        cracked: orch.cracked.clone(),
+        loot: orch.loot.clone(),
+        findings: orch.findings.clone(),
+        xp: orch.xp,
+    };
+    if let Err(e) = loot_store.write_report(&doc) {
+        return fail(format!("report: {e}"));
+    }
+    let latest: ReportDoc = serde_json::from_str(
+        &std::fs::read_to_string(root.join("loot/reports/latest.json")).expect("latest report"),
+    )
+    .expect("typed report");
+    if latest != doc {
+        return fail("report does not round-trip".into());
+    }
+
+    eprintln!(
+        "lab ok: joined={} discovered={} cracked={} loot={} findings={} xp={} battery_pause=yes report=latest.json",
+        sim::DEMO_JOIN_SSID,
+        hosts.len(),
         orch.cracked.len(),
         orch.loot.len(),
         orch.findings.len(),
@@ -634,9 +991,10 @@ fn main() -> ExitCode {
         Some("capture") => cmd_capture(),
         Some("reward") => cmd_reward(),
         Some("engine") => cmd_engine(),
+        Some("lab") => cmd_lab(),
         Some("validate") => cmd_validate(),
         Some("help") | Some("-h") | Some("--help") => {
-            println!("usage: wifikitty [sim|capture|reward|engine|validate|help]");
+            println!("usage: wifikitty [sim|capture|reward|engine|lab|validate|help]");
             ExitCode::SUCCESS
         }
         Some(other) => {

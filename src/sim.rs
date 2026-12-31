@@ -454,6 +454,90 @@ impl ExfilSource for DemoExfilSource {
     }
 }
 
+/// Scripted discovery network view (the discovery-side analog of
+/// [`FakeRadioDriver`]/[`DemoJoinView`]): the ARP table and port scans
+/// match [`demo_hosts`] (the same scripted network the attack pipeline
+/// hunts), probes map ports to service names, and an out-of-scope subnet
+/// entry exercises CIDR scoping. The device binds the real ARP/scan/probe
+/// implementation behind the same [`crate::discovery::DiscoveryDriver`]
+/// trait — the contracts are identical, which is the point of the seam.
+#[derive(Debug)]
+pub struct DemoDiscoveryView {
+    table: Vec<(String, String)>,
+    broken: bool,
+}
+
+impl Default for DemoDiscoveryView {
+    fn default() -> Self {
+        DemoDiscoveryView {
+            table: vec![
+                ("10.0.0.20".into(), "02:cc:00:00:00:20".into()),
+                ("10.0.0.31".into(), "02:cc:00:00:00:31".into()),
+                ("10.0.0.52".into(), "02:cc:00:00:00:52".into()),
+                ("10.0.0.9".into(), "02:cc:00:00:00:09".into()),
+                // Out-of-scope noise: a different subnet.
+                ("192.168.1.5".into(), "02:cc:00:00:01:05".into()),
+            ],
+            broken: false,
+        }
+    }
+}
+
+impl DemoDiscoveryView {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Driver variant that malfunctions on every call (the fail-closed
+    /// case: a driver error ends both passes with `Err`, never a
+    /// partial inventory).
+    pub fn with_broken() -> Self {
+        DemoDiscoveryView {
+            broken: true,
+            ..Self::default()
+        }
+    }
+}
+
+impl crate::discovery::DiscoveryDriver for DemoDiscoveryView {
+    fn arp_table(&mut self) -> Result<Vec<(String, String)>, crate::discovery::DiscoveryError> {
+        if self.broken {
+            return Err(crate::discovery::DiscoveryError::Unavailable(
+                "driver down".into(),
+            ));
+        }
+        Ok(self.table.clone())
+    }
+    fn port_scan(&mut self, host: &str) -> Result<Vec<u16>, crate::discovery::DiscoveryError> {
+        if self.broken {
+            return Err(crate::discovery::DiscoveryError::Unavailable(
+                "driver down".into(),
+            ));
+        }
+        Ok(demo_hosts()
+            .into_iter()
+            .find(|h| h.ip == host)
+            .map(|h| h.open_ports)
+            .unwrap_or_default())
+    }
+    fn probe(
+        &mut self,
+        _host: &str,
+        port: u16,
+    ) -> Result<Option<String>, crate::discovery::DiscoveryError> {
+        let svc = match port {
+            21 => Some("ftp".to_string()),
+            22 => Some("ssh".to_string()),
+            23 => Some("telnet".to_string()),
+            80 => Some("http".to_string()),
+            443 => Some("https".to_string()),
+            445 => Some("smb".to_string()),
+            _ => None,
+        };
+        Ok(svc)
+    }
+}
+
 /// The demo STA network the join-driver seams join (§8.4/§8.6).
 pub const DEMO_JOIN_SSID: &str = "mesh-home";
 

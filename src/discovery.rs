@@ -218,65 +218,9 @@ mod tests {
     use super::*;
     use crate::catalog::Catalog;
     use crate::dispatch::{DispatchState, RetryPolicy, ScopePolicy};
-    use crate::sim::{demo_hosts, parity_arms, DEMO_NOW_EPOCH_S};
+    use crate::sim::{parity_arms, DemoDiscoveryView, DEMO_NOW_EPOCH_S};
 
     const T0: u64 = DEMO_NOW_EPOCH_S;
-
-    /// Scripted discovery view over the demo network: the ARP table and
-    /// port scans match [`demo_hosts`] (the same scripted network the
-    /// attack pipeline hunts), so connector output and pipeline input are
-    /// one coherent surface.
-    struct FakeDiscoveryView {
-        table: Vec<(String, String)>,
-        broken: bool,
-    }
-
-    impl FakeDiscoveryView {
-        fn new() -> Self {
-            FakeDiscoveryView {
-                table: vec![
-                    ("10.0.0.20".into(), "02:cc:00:00:00:20".into()),
-                    ("10.0.0.31".into(), "02:cc:00:00:00:31".into()),
-                    ("10.0.0.52".into(), "02:cc:00:00:00:52".into()),
-                    ("10.0.0.9".into(), "02:cc:00:00:00:09".into()),
-                    // Out-of-scope noise: a different subnet.
-                    ("192.168.1.5".into(), "02:cc:00:00:01:05".into()),
-                ],
-                broken: false,
-            }
-        }
-    }
-
-    impl DiscoveryDriver for FakeDiscoveryView {
-        fn arp_table(&mut self) -> Result<Vec<(String, String)>, DiscoveryError> {
-            if self.broken {
-                return Err(DiscoveryError::Unavailable("driver down".into()));
-            }
-            Ok(self.table.clone())
-        }
-        fn port_scan(&mut self, host: &str) -> Result<Vec<u16>, DiscoveryError> {
-            if self.broken {
-                return Err(DiscoveryError::Unavailable("driver down".into()));
-            }
-            Ok(demo_hosts()
-                .into_iter()
-                .find(|h| h.ip == host)
-                .map(|h| h.open_ports)
-                .unwrap_or_default())
-        }
-        fn probe(&mut self, _host: &str, port: u16) -> Result<Option<String>, DiscoveryError> {
-            let svc = match port {
-                21 => Some("ftp".to_string()),
-                22 => Some("ssh".to_string()),
-                23 => Some("telnet".to_string()),
-                80 => Some("http".to_string()),
-                443 => Some("https".to_string()),
-                445 => Some("smb".to_string()),
-                _ => None,
-            };
-            Ok(svc)
-        }
-    }
 
     #[test]
     fn cidr_membership_is_exact_and_fail_closed() {
@@ -335,7 +279,7 @@ mod tests {
     #[test]
     fn sweep_is_cidr_scoped_capped_and_detects_new_hosts() {
         let mut disc = Discovery::new();
-        let mut driver = FakeDiscoveryView::new();
+        let mut driver = DemoDiscoveryView::new();
         let mut bus = EventBus::new();
 
         let hosts = disc
@@ -382,7 +326,7 @@ mod tests {
     fn identify_output_feeds_attack_gating() {
         let catalog = Catalog::load_generated().expect("generated catalog");
         let mut disc = Discovery::new();
-        let mut driver = FakeDiscoveryView::new();
+        let mut driver = DemoDiscoveryView::new();
         let mut bus = EventBus::new();
 
         // Identify the crack target: verified ports + probe services.
@@ -465,8 +409,7 @@ mod tests {
     #[test]
     fn driver_and_input_errors_fail_closed() {
         let mut disc = Discovery::new();
-        let mut broken = FakeDiscoveryView::new();
-        broken.broken = true;
+        let mut broken = DemoDiscoveryView::with_broken();
         let mut bus = EventBus::new();
 
         let e = disc
@@ -482,7 +425,7 @@ mod tests {
 
         // Malformed CIDR: refused before spending I/O (even with a healthy
         // driver the sweep errors and the known set stays empty).
-        let mut healthy = FakeDiscoveryView::new();
+        let mut healthy = DemoDiscoveryView::new();
         let e = disc
             .sweep(&mut healthy, "not-a-cidr", 64, &mut bus)
             .expect_err("malformed cidr fails closed");
@@ -505,7 +448,7 @@ mod tests {
 
         let catalog = Catalog::load_generated().expect("generated catalog");
         let mut disc = Discovery::new();
-        let mut driver = FakeDiscoveryView::new();
+        let mut driver = DemoDiscoveryView::new();
         let mut bus = EventBus::new();
 
         // Join precondition through the join seam (fbd742f).
