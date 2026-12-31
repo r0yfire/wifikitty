@@ -55,6 +55,16 @@ printf '%s\n' "$LINE" > "$B/cmdline.txt"
 [ "$(wc -l < "$B/cmdline.txt")" -le 1 ] && echo "cmdline.txt: single-line OK" || { echo "ERROR: cmdline.txt multiline"; exit 1; }
 # 2c) enable sshd on first boot (belt-and-braces with the cloud-init runcmd)
 [ -f "$B/ssh" ] && echo "ssh: present" || { : > "$B/ssh"; echo "ssh: created"; }
+# 2d) E-ink HAT enablement (SPI + I2C1). Codified 2026-12-31 after the byte
+# gate caught a fresh flash missing these lines: they had only ever been
+# hand-appended to the acceptance card, never written by this script —
+# exactly the drift the single-writer rule exists to prevent. Idempotent.
+for tok in 'dtparam=spi=on' 'dtparam=i2c_arm=on'; do
+  if ! grep -qE "^${tok}" "$B/config.txt"; then
+    printf '%s\n' "$tok" >> "$B/config.txt"
+    echo "config.txt: appended $tok (E-ink HAT)"
+  fi
+done
 # 3) verify everything
 echo "== after: dwc2 lines"; grep -n "dwc2" "$B/config.txt"
 echo "== after: cmdline"; cat "$B/cmdline.txt"

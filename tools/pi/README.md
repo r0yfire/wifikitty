@@ -140,6 +140,15 @@ so that incident's evidence points away from card contents; the re-flash
 below is for determinism, and the gate makes the next occurrence
 diagnosable in one second.
 
+The gate proved itself on its first run the same day: on the freshly
+flashed card it FAILED on the two E-ink `dtparam` lines — they had only
+ever existed as a hand-append to the old acceptance card, never codified
+in the writer, so a fresh flash silently lacked them. Exactly the drift
+class the single-writer rule exists to prevent. `fix_bootfs.sh` now
+appends them idempotently (section 2d); re-run → `BOOTFS-OK` → ejected.
+(Side evidence: `dtoverlay=nospi10` appears on the fresh flash too — it
+ships with the image and was never a local edit.)
+
 ## Status (2026-12-31)
 
 The acceptance SD was provisioned (trixie armhf, cloud-init user `pi`).
