@@ -17,6 +17,11 @@ DEV=$(networksetup -listallhardwareports | grep -A1 -F "Hardware Port: $SVC" | a
 [ -n "$DEV" ] || { echo "ERROR: no hardware port named '$SVC' — check: networksetup -listallhardwareports"; exit 1; }
 echo "== hardware port '$SVC' -> $DEV; setting $IP/$MASK (sudo required):"
 sudo networksetup -setmanual "$SVC" "$IP" "$MASK" || { echo "ERROR: networksetup -setmanual failed"; exit 1; }
+# macOS quirk (observed 2026-12-31): the service config can sit unapplied —
+# the live interface keeps no address and "status: inactive" until refreshed.
+# Force-apply directly and make sure the service is enabled.
+sudo networksetup -setnetworkserviceenabled "$SVC" on 2>/dev/null || true
+sudo ifconfig "$DEV" inet "$IP" netmask "$MASK" up || { echo "ERROR: ifconfig apply failed"; exit 1; }
 sleep 2
 echo "== interface state:"
 ifconfig "$DEV" | grep -E "inet |status"
