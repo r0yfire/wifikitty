@@ -21,6 +21,9 @@ htmlcov/
 /target/
 **/*.rs.bk
 
+# --- Pi acceptance images (tools/pi/ symlinks or copies; never committed) ---
+*.img.xz
+
 # --- Editors / OS ---
 .vscode/
 .idea/
