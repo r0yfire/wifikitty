@@ -14,6 +14,7 @@ pub mod dispatch;
 pub mod engine;
 pub mod event_bus;
 pub mod manifest;
+pub mod prescan;
 pub mod radio;
 pub mod rewards;
 pub mod sim;

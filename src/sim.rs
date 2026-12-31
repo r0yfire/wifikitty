@@ -16,6 +16,7 @@ use crate::dispatch::{
 };
 use crate::event_bus::{EngineEvent, EventBus};
 use crate::manifest::{CaptureQuality, ManifestStore};
+use crate::prescan::{hop_schedule, prescan_gate, Blacklist, ChannelPolicy, GateDecision};
 use crate::radio::{
     accept_capture, select_lever, BssInfo, CaptureEvidence, Lever, RadioDriver, RadioError,
     RadioPhase,
@@ -148,7 +149,9 @@ impl RadioDriver for FakeRadioDriver {
 }
 
 /// Three simulated APs: an open-client home network, a PMF-protected cafe,
-/// and an empty lab AP that the pre-scan client gate must skip
+/// and an empty lab AP — client-less, so the pre-scan gate escalates it to
+/// the client-free PMKID-solicitation lever (§8.2/§8.3) and the fake
+/// cracker fails on it (proving no false-positive XP on the demo path)
 /// (pwnagotchi-zero battery-saver pattern).
 pub fn demo_aps() -> Vec<FakeAp> {
     vec![
@@ -253,61 +256,83 @@ pub fn run_scripted_hunt(catalog: &Catalog, aps: &[FakeAp]) -> SimOutput {
     // The driver is fresh (monitor phase) and the BSS list is fixed, so
     // the scan cannot fail here.
     let bsses = driver.scan().expect("monitor-phase scan");
-    for bss in &bsses {
-        // Pre-scan client gate: skip APs with no observed clients.
-        if bss.clients == 0 {
-            bus.publish(EngineEvent::SkippedNoClients {
-                bssid: bss.bssid.clone(),
-            });
-            continue;
-        }
-        let lever = select_lever(bss.pmf);
-        bus.publish(EngineEvent::LeverSelected {
-            bssid: bss.bssid.clone(),
-            lever: lever.name(),
-        });
-        let ok = dispatch(
-            catalog,
-            &arms,
-            &scope,
-            &retry,
-            &mut state,
-            lever.action_id(),
-            serde_json::json!({"bssid": bss.bssid, "channel": bss.channel}),
-            now,
-            None,
-            &mut bus,
-        );
-        if !ok {
-            continue;
-        }
-        // Driver output → verified acceptance → manifest: unverified
-        // evidence is rejected here and never recorded (§8.3).
-        let evidence = driver
-            .apply_lever(lever, &bss.bssid)
-            .expect("bssid came from this driver's own scan");
-        match accept_capture(&evidence) {
-            None => bus.publish(EngineEvent::CaptureRejected {
-                bssid: bss.bssid.clone(),
-            }),
-            Some(quality) => {
-                bus.publish(EngineEvent::CaptureVerified {
-                    bssid: bss.bssid.clone(),
-                    quality: match quality {
-                        CaptureQuality::Pmkid => "pmkid",
-                        CaptureQuality::Eapol => "eapol",
-                        CaptureQuality::Partial => "partial",
-                    },
-                });
-                manifest.record_capture(&bss.bssid, &bss.ssid, bss.channel, bss.pmf, quality, now);
-                bus.publish(EngineEvent::ManifestAppended {
-                    bssid: bss.bssid.clone(),
-                });
-                if arms.is_armed("crack_upload") && manifest.mark_submitted(&bss.bssid, now).is_ok()
-                {
-                    bus.publish(EngineEvent::Submitted {
+    // Pre-scan gating (§8.3, pwnagotchi-zero): decaying blacklist + the
+    // channel/hop schedule the real monitor driver walks with per-hop
+    // dwell. The gate — not this loop — owns skip-vs-lever decisions.
+    let mut blacklist = Blacklist::default();
+    let channel_policy = ChannelPolicy::default();
+    for channel in hop_schedule(&bsses, &channel_policy) {
+        for bss in bsses.iter().filter(|b| b.channel == channel) {
+            match prescan_gate(bss, &blacklist, now) {
+                GateDecision::Skip { .. } => {
+                    bus.publish(EngineEvent::SkippedBlacklisted {
                         bssid: bss.bssid.clone(),
                     });
+                    continue;
+                }
+                GateDecision::Capture { lever } => {
+                    bus.publish(EngineEvent::LeverSelected {
+                        bssid: bss.bssid.clone(),
+                        lever: lever.name(),
+                    });
+                    let ok = dispatch(
+                        catalog,
+                        &arms,
+                        &scope,
+                        &retry,
+                        &mut state,
+                        lever.action_id(),
+                        serde_json::json!({"bssid": bss.bssid, "channel": bss.channel}),
+                        now,
+                        None,
+                        &mut bus,
+                    );
+                    if !ok {
+                        continue;
+                    }
+                    // Driver output → verified acceptance → manifest:
+                    // unverified evidence is rejected here, strikes the
+                    // blacklist, and never reaches the manifest (§8.3).
+                    let evidence = driver
+                        .apply_lever(lever, &bss.bssid)
+                        .expect("bssid came from this driver's own scan");
+                    match accept_capture(&evidence) {
+                        None => {
+                            blacklist.note_failure(&bss.bssid, now);
+                            bus.publish(EngineEvent::CaptureRejected {
+                                bssid: bss.bssid.clone(),
+                            });
+                        }
+                        Some(quality) => {
+                            blacklist.note_success(&bss.bssid);
+                            bus.publish(EngineEvent::CaptureVerified {
+                                bssid: bss.bssid.clone(),
+                                quality: match quality {
+                                    CaptureQuality::Pmkid => "pmkid",
+                                    CaptureQuality::Eapol => "eapol",
+                                    CaptureQuality::Partial => "partial",
+                                },
+                            });
+                            manifest.record_capture(
+                                &bss.bssid,
+                                &bss.ssid,
+                                bss.channel,
+                                bss.pmf,
+                                quality,
+                                now,
+                            );
+                            bus.publish(EngineEvent::ManifestAppended {
+                                bssid: bss.bssid.clone(),
+                            });
+                            if arms.is_armed("crack_upload")
+                                && manifest.mark_submitted(&bss.bssid, now).is_ok()
+                            {
+                                bus.publish(EngineEvent::Submitted {
+                                    bssid: bss.bssid.clone(),
+                                });
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1001,12 +1026,30 @@ mod tests {
     fn demo_hunt_runs_end_to_end() {
         let catalog = Catalog::load_generated().expect("generated catalog");
         let out = run_demo(&catalog).expect("demo hunt");
-        // 3 APs scanned; the empty one is skipped by the client gate.
+        // Client-less lab AP escalates to client-free PMKID solicitation
+        // (§8.2/§8.3): verified material is recorded and submitted — but
+        // the fake cracker fails on it, so no false-positive XP (§8.3).
         assert!(out
             .events
             .iter()
-            .any(|e| matches!(e, EngineEvent::SkippedNoClients { .. })));
-        // Two captures, both cracked, reward flowed to the pet.
+            .any(|e| matches!(e, EngineEvent::CaptureVerified { bssid, .. }
+                if bssid == "02:aa:bb:00:00:03")));
+        assert_eq!(
+            out.manifest
+                .get("02:aa:bb:00:00:03")
+                .expect("lab row")
+                .quality,
+            CaptureQuality::Pmkid
+        );
+        assert_eq!(
+            out.manifest
+                .get("02:aa:bb:00:00:03")
+                .expect("lab row")
+                .state,
+            ManifestState::Submitted
+        );
+        // Two captures cracked, reward flowed to the pet; the lab AP
+        // contributed zero XP.
         assert_eq!(out.manifest.count_state(ManifestState::Cracked), 2);
         assert_eq!(out.total_xp, 2 * XP_PER_CRACK);
         assert!(out.events.iter().any(|e| matches!(
@@ -1164,5 +1207,98 @@ mod tests {
         assert_eq!(ledger.kill_feed.len(), 2);
         drop(ledger);
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// §8.3 wiring contract — prescan feedback loop: gate decision →
+    /// lever → driver evidence → acceptance → blacklist strike → gate
+    /// skip. The producer (driver) and consumer (gate/blacklist) are
+    /// wired through the acceptance seam: unusable evidence strikes the
+    /// BSS, a hot BSS is skipped before any lever is spent (fail closed),
+    /// decay re-admits it, and verified material clears the record.
+    #[test]
+    fn prescan_blacklist_feedback_loop_wires_to_gate() {
+        use crate::prescan::SkipReason;
+
+        /// A driver whose one BSS yields unusable (empty) evidence — the
+        /// real monitor driver hits this on collisions/weak signal; the
+        /// seam contract is that acceptance rejects it and the blacklist
+        /// reacts. Stimulus levers would fabricate nothing from it.
+        struct NoSignalDriver;
+        impl RadioDriver for NoSignalDriver {
+            fn phase(&self) -> RadioPhase {
+                RadioPhase::Monitor
+            }
+            fn set_phase(&mut self, _phase: RadioPhase) {}
+            fn scan(&mut self) -> Result<Vec<BssInfo>, RadioError> {
+                Ok(vec![BssInfo {
+                    bssid: "02:cc:cc:00:00:09".into(),
+                    ssid: "quiet".into(),
+                    channel: 6,
+                    pmf: false,
+                    clients: 2,
+                }])
+            }
+            fn apply_lever(
+                &mut self,
+                _lever: Lever,
+                bssid: &str,
+            ) -> Result<CaptureEvidence, RadioError> {
+                Ok(CaptureEvidence {
+                    bssid: bssid.into(),
+                    ..CaptureEvidence::default()
+                })
+            }
+        }
+
+        let mut driver = NoSignalDriver;
+        let mut blacklist = Blacklist::default();
+        let now = DEMO_NOW_EPOCH_S;
+        let bss = driver.scan().expect("scan").remove(0);
+
+        // Sweep 1: gate admits the cold BSS with the PMF-aware lever;
+        // unusable evidence is rejected at acceptance and strikes it.
+        assert_eq!(
+            prescan_gate(&bss, &blacklist, now),
+            GateDecision::Capture {
+                lever: Lever::QuietAssoc
+            },
+            "clients + no PMF -> quiet-assoc stimulus lever"
+        );
+        let ev = driver
+            .apply_lever(Lever::QuietAssoc, &bss.bssid)
+            .expect("lever");
+        assert!(accept_capture(&ev).is_none(), "empty evidence is rejected");
+        blacklist.note_failure(&bss.bssid, now);
+        assert!(
+            matches!(
+                prescan_gate(&bss, &blacklist, now),
+                GateDecision::Capture { .. }
+            ),
+            "one strike is below the skip threshold"
+        );
+
+        // Sweep 2: the second strike makes it hot — the gate skips before
+        // any lever is spent (fail closed, §8.3).
+        blacklist.note_failure(&bss.bssid, now);
+        assert_eq!(
+            prescan_gate(&bss, &blacklist, now),
+            GateDecision::Skip {
+                reason: SkipReason::Blacklisted
+            }
+        );
+
+        // Decay re-admits: no permanent grudges (§8.3 decaying blacklist).
+        assert!(matches!(
+            prescan_gate(&bss, &blacklist, now + 2 * 900),
+            GateDecision::Capture { .. }
+        ));
+
+        // A verified capture clears the record immediately (recovery).
+        blacklist.note_failure(&bss.bssid, now);
+        blacklist.note_success(&bss.bssid);
+        assert!(matches!(
+            prescan_gate(&bss, &blacklist, now),
+            GateDecision::Capture { .. }
+        ));
     }
 }

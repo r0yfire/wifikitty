@@ -20,7 +20,11 @@ pub enum EngineEvent {
     Scan {
         aps: usize,
     },
-    SkippedNoClients {
+    /// Pre-scan gate skip (§8.3, pwnagotchi-zero): the BSS is hot on the
+    /// decaying blacklist, so no lever is spent until strikes decay.
+    /// Client-less BSSes are no longer skipped here — the gate escalates
+    /// them to the client-free PMKID-solicitation lever instead.
+    SkippedBlacklisted {
         bssid: String,
     },
     LeverSelected {
@@ -82,7 +86,7 @@ impl EngineEvent {
     pub fn kind(&self) -> &'static str {
         match self {
             EngineEvent::Scan { .. } => "scan",
-            EngineEvent::SkippedNoClients { .. } => "skipped_no_clients",
+            EngineEvent::SkippedBlacklisted { .. } => "skipped_blacklisted",
             EngineEvent::LeverSelected { .. } => "lever_selected",
             EngineEvent::DispatchDenied { .. } => "dispatch_denied",
             EngineEvent::CaptureVerified { .. } => "capture_verified",
@@ -281,7 +285,7 @@ mod tests {
     fn kind_matches_serde_tag_for_every_variant() {
         let samples = vec![
             EngineEvent::Scan { aps: 0 },
-            EngineEvent::SkippedNoClients { bssid: "b".into() },
+            EngineEvent::SkippedBlacklisted { bssid: "b".into() },
             EngineEvent::LeverSelected {
                 bssid: "b".into(),
                 lever: "passive",
