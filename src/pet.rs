@@ -112,6 +112,13 @@ pub struct PetState {
     /// Hysteresis: the pending mood suggestion + when it started.
     pub pending_mood: Option<Mood>,
     pub pending_since_epoch_s: Option<u64>,
+    /// Idle days already decayed since the last reward — decay is
+    /// idempotent: every idle day decays exactly once, no matter how
+    /// many ticks straddle it (the 48 h duty demo pinned this).
+    /// `serde(default)` keeps pre-field v1 files loadable (they resume
+    /// with at-most-one-day-of-decay bookkeeping lost — honest floor).
+    #[serde(default)]
+    pub days_decayed: u64,
 }
 
 impl Default for PetState {
@@ -123,6 +130,7 @@ impl Default for PetState {
             last_rewarding_epoch_s: None,
             pending_mood: None,
             pending_since_epoch_s: None,
+            days_decayed: 0,
         }
     }
 }
@@ -164,19 +172,22 @@ pub struct PetPersona {
 }
 
 impl PetPersona {
-    /// Observe one spine event: rewarding activity refreshes recency;
-    /// `PetXp` awards also earn coins (tier-proportional). Everything
-    /// else is ignored — observers never miscount.
+    /// Observe one spine event: rewarding activity refreshes recency
+    /// (and the decay ledger); `PetXp` awards also earn coins
+    /// (tier-proportional). Everything else is ignored — observers
+    /// never miscount.
     pub fn observe(&mut self, event: &EngineEvent, now_epoch_s: u64) {
         match event {
             EngineEvent::PetXp { amount, .. } => {
                 self.state.last_rewarding_epoch_s = Some(now_epoch_s);
+                self.state.days_decayed = 0;
                 self.state.coins += coins_for_xp(*amount, &self.policy);
             }
             EngineEvent::CaptureVerified { .. }
             | EngineEvent::ServiceCracked { .. }
             | EngineEvent::Reward { .. } => {
                 self.state.last_rewarding_epoch_s = Some(now_epoch_s);
+                self.state.days_decayed = 0;
             }
             _ => {}
         }
@@ -192,8 +203,11 @@ impl PetPersona {
     }
 
     /// Idle decay: coins age per idle day (clamped at zero — never
-    /// negative debt). The reward recency itself is not decayed; the
-    /// ladder reads it directly.
+    /// negative debt). Idempotent: [`PetState::days_decayed`] makes
+    /// every idle day decay exactly once, no matter how many ticks
+    /// straddle it (a reboot or a busy duty loop never over-decays).
+    /// The reward recency itself is not decayed; the ladder reads it
+    /// directly.
     fn apply_idle_decay(&mut self, now_epoch_s: u64) {
         let decay_per_day = self.weights.decay_per_idle_day;
         if decay_per_day <= 0 {
@@ -206,11 +220,12 @@ impl PetPersona {
             return; // clock guard: never manufacture decay from skew
         }
         let idle_days = (now_epoch_s - last) / DAY_S;
-        if idle_days == 0 {
-            return;
+        if idle_days <= self.state.days_decayed {
+            return; // already decayed — never twice
         }
-        let decay = idle_days as i64 * decay_per_day as i64;
+        let decay = (idle_days - self.state.days_decayed) as i64 * decay_per_day as i64;
         self.state.coins = (self.state.coins - decay).max(0);
+        self.state.days_decayed = idle_days;
     }
 
     /// The mood ladder (pure, deterministic — ADR-0005 decision 5):
@@ -422,6 +437,25 @@ mod tests {
         // Above the low threshold the same activity thrills.
         let (mood, _) = pet.suggest(T0 + 1, &PowerState::Battery { pct: 50 });
         assert_eq!(mood, Mood::Excited);
+    }
+
+    /// Decay is idempotent (the 48 h duty demo pinned this): every idle
+    /// day decays exactly once no matter how many ticks straddle it, and
+    /// a fresh reward resets the ledger (recency restarts).
+    #[test]
+    fn idle_decay_is_idempotent_across_ticks() {
+        let mut pet = PetPersona::default();
+        pet.observe(&xp(150), T0); // coins 15, recency T0
+                                   // Tick hourly across two idle days: decay lands once per day.
+        for h in 1..=48 {
+            pet.tick(T0 + h * 3_600, &PowerState::OnAc);
+        }
+        assert_eq!(pet.state.coins, 13, "two idle days = two decay, never more");
+        assert_eq!(pet.state.days_decayed, 2);
+        // A fresh reward resets the ledger.
+        pet.observe(&xp(100), T0 + 48 * 3_600);
+        assert_eq!(pet.state.days_decayed, 0);
+        assert_eq!(pet.state.coins, 23);
     }
 
     /// The persisted state round-trips typed with the hysteresis

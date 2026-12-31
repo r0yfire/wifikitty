@@ -10,6 +10,11 @@
 //! `wifikitty lab`      §9-M3 exit: the unattended autonomous hunt —
 //!                      join → discover → crack → exfil → report, with
 //!                      battery-aware retry demonstrated mid-run
+//! `wifikitty pet`      §9-M4 exit: the 48h unattended pet duty cycle —
+//!                      mood reacts to cracks/battery/idle, comments
+//!                      never silent (offline template floor), e-ink
+//!                      face renders with pause-reasons, pet state
+//!                      survives a mid-hysteresis simulated reboot
 //! `wifikitty validate` load + validate the generated action catalog
 //! `wifikitty help`     usage
 
@@ -18,15 +23,20 @@ use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 use wifikitty::capture_engine::{CaptureConfig, CaptureEngine};
 use wifikitty::catalog::Catalog;
+use wifikitty::comment::{CommentContext, CommentTier, Narrator};
 use wifikitty::crack_sync::{ClosureBackend, CrackSyncPipeline, ManualBackend};
 use wifikitty::discovery::Discovery;
-use wifikitty::dispatch::{RetryPolicy, ScopePolicy};
+use wifikitty::dispatch::{Arms, RetryPolicy, ScopePolicy};
+use wifikitty::eink::{self, EinkDriver};
 use wifikitty::engine::{EngineConfig, EngineIo, Orchestrator, DEFAULT_SCAN_INTERVAL_S};
 use wifikitty::event_bus::{EngineEvent, EventBus};
 use wifikitty::join::{JoinLedger, JoinSupervisor};
-use wifikitty::loot::{CrackedRecord, LootStore, PowerState, ReportDoc, StolenRecord};
+use wifikitty::loot::{
+    BatteryPolicy, CrackedRecord, LootStore, PowerState, ReportDoc, StolenRecord,
+};
 use wifikitty::manifest::ManifestState;
-use wifikitty::rewards::{RewardLedger, XP_PER_CRACK};
+use wifikitty::pet::{Mood, PetPersona, PetPolicy};
+use wifikitty::rewards::{RewardLedger, RewardWeights, XP_PER_CRACK};
 use wifikitty::sim::{self, FakeRadioDriver};
 use wifikitty::state_store::store_at;
 
@@ -682,6 +692,550 @@ fn cmd_lab() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// §9-M4 host-side exit demo: the 48h unattended pet duty cycle.
+///
+/// The pet runs unattended on the injected clock for 48 simulated
+/// hours: the engine loop hunts (cracks land early, then skip-cracked
+/// idles), a scripted power profile exercises duty cycling (AC →
+/// critical-battery rest → low battery → AC), and the §8.7 personality
+/// layer reacts: the mood ladder commits through every rung
+/// (Content→Excited on the cracks, →Content as excitement decays,
+/// →Bored on long idle, →Sleeping on critical battery, →Bored on
+/// recovery), comments are narrated through the ladder's offline
+/// template floor — **never silent offline** (no model backends are
+/// attached at all) — and the e-ink face renders through the driver
+/// seam with pause-reasons visible. Mid-run, at the first critical
+/// commit, the pet layer "reboots" from §8.8 durable state: the
+/// hysteresis window survives and the commit still happens exactly
+/// once. Every check below is exit evidence; any mismatch fails.
+fn cmd_pet() -> ExitCode {
+    let fail = |msg: String| -> ExitCode {
+        eprintln!("pet failed: {msg}");
+        ExitCode::FAILURE
+    };
+    let catalog = match Catalog::load_generated() {
+        Ok(c) => c,
+        Err(e) => return fail(format!("catalog invalid: {e}")),
+    };
+    // §8.8 layout under one data root: loot/ + potfile/ + state/ + logs/.
+    let root = std::path::PathBuf::from("target/pet-demo");
+    // Demo sandbox: the run is deterministic and idempotent (the engine
+    // treats the root as durable state — the reset is the demo's, not
+    // the engine's; durability is proven by the reboot self-check).
+    let _ = std::fs::remove_dir_all(&root);
+    let cfg = EngineConfig {
+        loot_dir: Some(root.join("loot")),
+        state_dir: Some(root.clone()),
+        ..EngineConfig::default()
+    };
+    let scope = ScopePolicy {
+        deny_hosts: vec!["10.0.0.9".into()],
+        ..ScopePolicy::default()
+    };
+    let arms = sim::parity_arms();
+    let retry = RetryPolicy::default();
+    let battery = BatteryPolicy::default();
+    let t0 = sim::DEMO_NOW_EPOCH_S;
+    let td = t0 + 1; // duty start: the first joined epoch
+    const DUTY_EPOCHS: u64 = 960; // 48 h at the 180 s engine cadence
+    const HOUR_S: u64 = 3_600;
+
+    /// The scripted power profile (duty cycling): AC for 20 h, then a
+    /// critical-battery rest hour (4%), a low-battery hour (30% —
+    /// attacks allowed, capped), then AC to the end.
+    fn power_for(hours: u64) -> PowerState {
+        match hours {
+            20 => PowerState::Battery { pct: 4 },
+            21 => PowerState::Battery { pct: 30 },
+            _ => PowerState::OnAc,
+        }
+    }
+
+    // The spine: typed events out. The reward ledger rides along as a
+    // pure observer with an honest per-epoch clock (kill-feed
+    // timestamps are the loop's, not a constant).
+    let clock = Arc::new(Mutex::new(t0));
+    let mut bus = EventBus::new();
+    let ledger = Arc::new(Mutex::new(RewardLedger::default()));
+    {
+        let sink = ledger.clone();
+        let clock = clock.clone();
+        bus.subscribe(move |event: &EngineEvent| {
+            let now = *clock.lock().expect("clock");
+            sink.lock().expect("ledger").consume(event, now);
+        });
+    }
+
+    // Join-driver seam (§8.4/§8.6): blocked epoch first (auditable),
+    // then the supervisor joins and the fold opens the gate.
+    let mut joiner = JoinSupervisor::new();
+    joiner.provision(sim::DEMO_JOIN_SSID);
+    let mut join_view = sim::DemoJoinView::new();
+    let join_ledger = Arc::new(Mutex::new(JoinLedger::default()));
+    {
+        let sink = join_ledger.clone();
+        bus.subscribe(move |event: &EngineEvent| {
+            sink.lock().expect("join ledger").consume(event);
+        });
+    }
+
+    let connector: Arc<Mutex<dyn wifikitty::attack::ServiceConnector>> =
+        Arc::new(Mutex::new(sim::DemoConnector));
+    let exfil_source = sim::DemoExfilSource;
+    let loot_store = LootStore::new(root.clone());
+    let store = store_at(&root);
+    let hosts = sim::demo_hosts();
+    let mut orch = Orchestrator::new(); // default: not joined (fail closed)
+
+    // Phase 0 — the link is down: the join gate blocks the epoch.
+    let no_hosts: Vec<sim::FakeHost> = Vec::new();
+    let io0 = EngineIo {
+        hosts: &no_hosts,
+        connector: &connector,
+        exfil_source: &exfil_source,
+        store: &loot_store,
+        power: PowerState::OnAc,
+    };
+    *clock.lock().expect("clock") = t0;
+    if let Err(e) = orch.step(&catalog, &arms, &scope, &retry, &cfg, t0, &io0, &mut bus) {
+        return fail(format!("epoch {t0}: {e}"));
+    }
+
+    // Phase 1 — autonomous join.
+    if let Err(e) = joiner.sync(&mut join_view, &mut bus) {
+        return fail(format!("join supervisor: {e}"));
+    }
+    orch.join = join_ledger.lock().expect("join ledger").state().clone();
+    if !orch.join.is_joined() {
+        return fail("join gate never opened (fold disagrees)".into());
+    }
+
+    // --- The §8.7 personality layer: pet + comment ladder + e-ink. ---
+    let mut pet = PetPersona::default();
+    // Offline discipline: NO model backends are attached — the template
+    // floor answers every narration (never silent offline, §9-M4).
+    let mut narrator = Narrator::default();
+    let mut surface = sim::FakeEinkSurface::new();
+    // (epoch, text, tier) for every comment; (mood, status) per rendered
+    // face — the self-checks below read these.
+    let mut comments: Vec<(u64, String, CommentTier)> = Vec::new();
+    let mut face_log: Vec<(Mood, Option<String>)> = Vec::new();
+    let mut mood_path: Vec<(Mood, Mood)> = Vec::new();
+    let mut paused_epochs = 0usize;
+    let mut pot_before_window: Option<usize> = None;
+    let mut pot_after_window: Option<usize> = None;
+    let mut rebooted = false;
+
+    // Narrate one context through the ladder and publish it (the pet is
+    // audibly alive: every comment rides the spine).
+    #[allow(clippy::too_many_arguments)]
+    fn narrate(
+        narrator: &mut Narrator,
+        arms: &Arms,
+        bus: &mut EventBus,
+        comments: &mut Vec<(u64, String, CommentTier)>,
+        mood: Mood,
+        kind: &'static str,
+        subject: &str,
+        now: u64,
+    ) {
+        let ctx = CommentContext {
+            mood,
+            event_kind: kind,
+            subject,
+            now_epoch_s: now,
+        };
+        let r = narrator.narrate(&ctx, arms, None, None);
+        comments.push((now, r.text.clone(), r.tier));
+        bus.publish(EngineEvent::CommentPosted {
+            tier: r.tier,
+            text: r.text,
+        });
+    }
+
+    // Render the face through the driver seam (fake panel records it;
+    // the device binds the real HAT behind the same trait).
+    fn render_face(
+        pet: &PetPersona,
+        xp: i32,
+        status: Option<&str>,
+        surface: &mut sim::FakeEinkSurface,
+        face_log: &mut Vec<(Mood, Option<String>)>,
+    ) -> Result<(), wifikitty::eink::EinkError> {
+        let ctx = eink::FaceContext::from_pet(&pet.state, xp as i64, status);
+        let face = eink::render(&ctx);
+        face_log.push((pet.state.mood, status.map(str::to_string)));
+        surface.render(&face)
+    }
+
+    // --- The 48 h duty loop. ---
+    let mut cursor = bus.events().len();
+    for k in 0..DUTY_EPOCHS {
+        let now = td + k * DEFAULT_SCAN_INTERVAL_S;
+        let power = power_for((now - td) / HOUR_S);
+        let duty_status = match power {
+            PowerState::Battery { pct } if !battery.attacks_allowed(&power) => {
+                Some(format!("duty: critical battery {pct}% — sweep paused"))
+            }
+            PowerState::Battery { pct } if pct <= battery.low_pct => {
+                Some(format!("duty: low battery {pct}% — excitement capped"))
+            }
+            _ => None,
+        };
+
+        // §8.8 durability, mid-hysteresis: at the first critical commit
+        // epoch the pet layer restarts from disk. The pending window is
+        // saved and reloaded intact; the commit must still happen exactly
+        // once, after the reboot. (The engine's books live on — this is
+        // the pet-layer restart contract, §8.8 `state/pet_state.json`.)
+        if k == 401 && !rebooted {
+            if let Err(e) = store.save_pet_state(&pet.state) {
+                return fail(format!("reboot save: {e}"));
+            }
+            let snapshot = pet.state.clone();
+            let loaded = match store.load_pet_state() {
+                Ok(Some(s)) => s,
+                Ok(None) => return fail("reboot: pet state missing".into()),
+                Err(e) => return fail(format!("reboot load: {e}")),
+            };
+            if loaded != snapshot {
+                return fail("reboot: pet state did not round-trip".into());
+            }
+            if loaded.pending_mood != Some(Mood::Sleeping) {
+                return fail(format!(
+                    "reboot: hysteresis window not pending at save ({:?})",
+                    loaded.pending_mood
+                ));
+            }
+            pet = PetPersona {
+                policy: PetPolicy::default(),
+                weights: RewardWeights::default(),
+                battery: BatteryPolicy::default(),
+                state: loaded,
+            };
+            narrator = Narrator::default(); // stateless offline floor
+            rebooted = true;
+        }
+
+        // Potfile bookends around the critical window (no credential is
+        // spent while the sweep is paused).
+        if k == 400 {
+            pot_before_window = Some(
+                std::fs::read_to_string(root.join("potfile/crackedpwd.jsonl"))
+                    .map(|raw| raw.lines().filter(|l| !l.is_empty()).count())
+                    .unwrap_or(0),
+            );
+        }
+        if k == 420 {
+            pot_after_window = Some(
+                std::fs::read_to_string(root.join("potfile/crackedpwd.jsonl"))
+                    .map(|raw| raw.lines().filter(|l| !l.is_empty()).count())
+                    .unwrap_or(0),
+            );
+        }
+
+        *clock.lock().expect("clock") = now;
+        let io = EngineIo {
+            hosts: &hosts,
+            connector: &connector,
+            exfil_source: &exfil_source,
+            store: &loot_store,
+            power,
+        };
+        if let Err(e) = orch.step(&catalog, &arms, &scope, &retry, &cfg, now, &io, &mut bus) {
+            return fail(format!("epoch {now}: {e}"));
+        }
+
+        // Observe the epoch's events (producers publish, consumers
+        // observe — on the loop's clock).
+        let mut pause_reason: Option<String> = None;
+        let new_len = bus.events().len();
+        for i in cursor..new_len {
+            let e = bus.events()[i].clone();
+            pet.observe(&e, now);
+            match &e {
+                EngineEvent::AttackSweepPaused { reason } => {
+                    paused_epochs += 1;
+                    pause_reason = Some(reason.clone());
+                }
+                EngineEvent::ServiceCracked { host, service } => {
+                    narrate(
+                        &mut narrator,
+                        &arms,
+                        &mut bus,
+                        &mut comments,
+                        pet.state.mood,
+                        "service_cracked",
+                        &format!("{host}:{service}"),
+                        now,
+                    );
+                }
+                _ => {}
+            }
+        }
+        cursor = new_len;
+
+        // The pet ticks on the injected clock: a committed mood
+        // transition is published (auditable, never silent) + narrated
+        // + rendered.
+        if let Some(t) = pet.tick(now, &power) {
+            mood_path.push((t.from, t.to));
+            bus.publish(EngineEvent::MoodChanged {
+                from: t.from,
+                to: t.to,
+                reason: t.reason.clone(),
+            });
+            narrate(
+                &mut narrator,
+                &arms,
+                &mut bus,
+                &mut comments,
+                t.to,
+                "mood_changed",
+                &format!("{:?}->{:?}", t.from, t.to),
+                now,
+            );
+            let status = pause_reason
+                .as_deref()
+                .map(|r| format!("duty: {r}"))
+                .or_else(|| duty_status.clone());
+            if let Err(e) = render_face(
+                &pet,
+                orch.xp,
+                status.as_deref(),
+                &mut surface,
+                &mut face_log,
+            ) {
+                return fail(format!("face render at {now}: {e:?}"));
+            }
+        }
+
+        // Hourly patrol: narrate + render (the never-silent cadence and
+        // the face-refresh cadence of the duty cycle).
+        if (now - td).is_multiple_of(HOUR_S) {
+            let hours = (now - td) / HOUR_S;
+            narrate(
+                &mut narrator,
+                &arms,
+                &mut bus,
+                &mut comments,
+                pet.state.mood,
+                "duty_patrol", // no event table: the mood floor answers
+                &format!("hour {hours} of 48 — {} hosts known", hosts.len()),
+                now,
+            );
+            if let Err(e) = render_face(
+                &pet,
+                orch.xp,
+                duty_status.as_deref(),
+                &mut surface,
+                &mut face_log,
+            ) {
+                return fail(format!("face render at {now}: {e:?}"));
+            }
+            // §8.8 checkpoint: the duty loop persists the pet's state on
+            // the hourly cadence — a crash loses at most one hour of
+            // mood history, never the book.
+            if let Err(e) = store.save_pet_state(&pet.state) {
+                return fail(format!("pet state checkpoint at {now}: {e}"));
+            }
+        }
+    }
+
+    // stdout JSONL surface: the run's event stream, in order.
+    for event in bus.events() {
+        let line = serde_json::to_string(event).expect("event serialization");
+        println!("{line}");
+    }
+
+    // --- Self-checks: the §9-M4 exit evidence, all in one run. ---
+    let kinds: Vec<&str> = bus.events().iter().map(|e| e.kind()).collect();
+    let count = |k: &str| kinds.iter().filter(|x| **x == k).count();
+
+    // Join: blocked exactly once, honest order.
+    let blocked = count("join_gate_blocked");
+    let started = kinds.iter().position(|k| *k == "join_started");
+    let succeeded = kinds.iter().position(|k| *k == "join_succeeded");
+    if blocked != 1 || !matches!((started, succeeded), (Some(a), Some(b)) if a < b) {
+        return fail(format!(
+            "join sequence wrong (blocked={blocked}, started={started:?}, succeeded={succeeded:?})"
+        ));
+    }
+
+    // Duty cycle really ran for 48 h: discovery + vuln assessment kept
+    // cadence across every epoch band.
+    if count("hosts_discovered") < 900 || count("vuln_findings") < 500 {
+        return fail(format!(
+            "duty cadence wrong (discovered={} vulns={})",
+            count("hosts_discovered"),
+            count("vuln_findings")
+        ));
+    }
+
+    // Books: the demo network yields exactly its scripted credentials,
+    // once each (skip-cracked across 960 epochs).
+    if orch.cracked.len() != 3 || orch.xp != 450 || orch.loot.len() != 3 {
+        return fail(format!(
+            "books wrong (cracked={} loot={} xp={})",
+            orch.cracked.len(),
+            orch.loot.len(),
+            orch.xp
+        ));
+    }
+    let ledger = ledger.lock().expect("ledger");
+    if ledger.xp != orch.xp || ledger.kill_feed.len() != orch.cracked.len() {
+        return fail(format!(
+            "reward ledger out of sync (xp {} vs {}, feed {} vs {})",
+            ledger.xp,
+            orch.xp,
+            ledger.kill_feed.len(),
+            orch.cracked.len()
+        ));
+    }
+    drop(ledger);
+
+    // Mood reacts (the §9-M4 exit, exact): the committed path runs
+    // every rung — cracks thrill, excitement decays to baseline, idle
+    // bores, critical battery rests, recovery wakes — and each commits
+    // exactly once (the reboot never duplicates or loses one).
+    let expected_path = vec![
+        (Mood::Content, Mood::Excited),
+        (Mood::Excited, Mood::Content),
+        (Mood::Content, Mood::Bored),
+        (Mood::Bored, Mood::Sleeping),
+        (Mood::Sleeping, Mood::Bored),
+    ];
+    if mood_path != expected_path || count("mood_changed") != expected_path.len() {
+        return fail(format!(
+            "mood path wrong: {mood_path:?} (mood_changed events={})",
+            count("mood_changed")
+        ));
+    }
+
+    // Battery: the sweep paused every critical epoch (audible, never
+    // silent) and no credential was spent while paused.
+    if paused_epochs != 20 {
+        return fail(format!(
+            "critical-battery pauses wrong: {paused_epochs} != 20"
+        ));
+    }
+    if count("attack_sweep_paused") != 20 {
+        return fail(format!(
+            "pause events wrong: {}",
+            count("attack_sweep_paused")
+        ));
+    }
+    match (pot_before_window, pot_after_window) {
+        (Some(b), Some(a)) if b == a && b == 3 => {}
+        other => return fail(format!("potfile not stable across the pause: {other:?}")),
+    }
+
+    // Never silent offline (the §9-M4 exit): 48 hourly patrols + 5 mood
+    // transitions + 3 cracks = 56 comments, every one answered by the
+    // offline template floor (no model backends attached), none empty,
+    // and no silence gap longer than the hourly cadence (+ epoch slack).
+    let expected_comments = 48 + expected_path.len() + 3;
+    if comments.len() != expected_comments || count("comment_posted") != expected_comments {
+        return fail(format!(
+            "comment count wrong: {} narrated, {} posted (expected {expected_comments})",
+            comments.len(),
+            count("comment_posted")
+        ));
+    }
+    if comments
+        .iter()
+        .any(|(_, text, _)| text.trim().is_empty() || text.contains("{subject}"))
+    {
+        return fail("empty or unresolved comment".into());
+    }
+    if comments
+        .iter()
+        .any(|(_, _, tier)| *tier != CommentTier::Templates)
+    {
+        return fail("a model tier answered offline — ladder gate wrong".into());
+    }
+    let mut comment_epochs: Vec<u64> = comments.iter().map(|(t, _, _)| *t).collect();
+    comment_epochs.sort_unstable();
+    if comment_epochs.first() != Some(&td) || comment_epochs.last() != Some(&(td + 47 * HOUR_S)) {
+        return fail(format!(
+            "comment span wrong: first={:?} last={:?} (expected {td}..{})",
+            comment_epochs.first(),
+            comment_epochs.last(),
+            td + 47 * HOUR_S
+        ));
+    }
+    let max_gap = comment_epochs
+        .windows(2)
+        .map(|w| w[1] - w[0])
+        .max()
+        .unwrap_or(0);
+    if max_gap > HOUR_S + DEFAULT_SCAN_INTERVAL_S {
+        return fail(format!("silence gap {max_gap}s exceeds the hourly cadence"));
+    }
+
+    // The face renders through the driver seam (the §9-M4 exit, host
+    // side): every frame matches the mood at render time, and the
+    // pause-reason line surfaces duty cycling during the critical hour.
+    if surface.frames.len() != face_log.len() || face_log.len() != 48 + expected_path.len() {
+        return fail(format!(
+            "frame count wrong: {} rendered, {} logged (expected {})",
+            surface.frames.len(),
+            face_log.len(),
+            48 + expected_path.len()
+        ));
+    }
+    for (frame, (mood, status)) in surface.frames.iter().zip(&face_log) {
+        if frame.expression != eink::Expression::from(*mood) {
+            return fail(format!(
+                "face expression {:?} != mood {mood:?}",
+                frame.expression
+            ));
+        }
+        if let Some(s) = status {
+            if !frame.lines.iter().any(|l| l == s) {
+                return fail(format!("pause-reason line missing from face: {s}"));
+            }
+        }
+    }
+    if !face_log
+        .iter()
+        .any(|(_, s)| s.as_deref().is_some_and(|s| s.contains("sweep paused")))
+    {
+        return fail("no face showed the critical-battery pause reason".into());
+    }
+
+    // Reboot durability: the pet layer restarted mid-hysteresis and the
+    // durable state matches the live book (engine state + pet state).
+    if !rebooted {
+        return fail("reboot never happened".into());
+    }
+    match store.load_state() {
+        Ok(Some(state)) if state.xp == orch.xp => {}
+        Ok(other) => return fail(format!("persisted state missing or stale: {other:?}")),
+        Err(e) => return fail(format!("state store: {e}")),
+    }
+    match store.load_pet_state() {
+        Ok(Some(state)) if state == pet.state => {}
+        Ok(other) => return fail(format!("persisted pet state missing or stale: {other:?}")),
+        Err(e) => return fail(format!("pet state store: {e}")),
+    }
+
+    eprintln!(
+        "pet ok: hours=48 cracked={} xp={} moods={} comments={} frames={} pauses={} never_silent=yes reboot=mid-hysteresis",
+        orch.cracked.len(),
+        orch.xp,
+        std::iter::once(Mood::Content)
+            .chain(mood_path.iter().map(|(_, to)| *to))
+            .map(|m| format!("{m:?}").to_lowercase())
+            .collect::<Vec<_>>()
+            .join(">"),
+        comments.len(),
+        surface.frames.len(),
+        paused_epochs
+    );
+    ExitCode::SUCCESS
+}
+
 /// §9-M1 host-side exit demo: the headless capture engine runs a full
 /// multi-epoch loop — scan → pre-scan gating → lever work → verified
 /// acceptance → durable manifest → submit → crack-sync → reward — with
@@ -992,9 +1546,10 @@ fn main() -> ExitCode {
         Some("reward") => cmd_reward(),
         Some("engine") => cmd_engine(),
         Some("lab") => cmd_lab(),
+        Some("pet") => cmd_pet(),
         Some("validate") => cmd_validate(),
         Some("help") | Some("-h") | Some("--help") => {
-            println!("usage: wifikitty [sim|capture|reward|engine|lab|validate|help]");
+            println!("usage: wifikitty [sim|capture|reward|engine|lab|pet|validate|help]");
             ExitCode::SUCCESS
         }
         Some(other) => {
