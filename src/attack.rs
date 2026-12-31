@@ -475,4 +475,153 @@ mod tests {
         }
         assert_eq!(n, 6, "the parity set: ssh/ftp/smb/telnet/rdp/sql");
     }
+
+    /// The task's contract chain (verification policy §7): identify
+    /// output → parent/child gating → attack inputs → crack → exfil
+    /// child. Each hop consumes exactly what the previous hop produced:
+    /// the verified scan output is the port-condition input, the identify
+    /// success unlocks the brute-force child per target, the gated
+    /// request shape is what the runner spends, and the crack success
+    /// unlocks the exfil child (any-of parents, exfil arm).
+    #[test]
+    fn identify_to_parent_gating_to_attack_inputs_to_exfil() {
+        use crate::discovery::DiscoveredHost;
+        use crate::dispatch::{
+            check, Decision, DispatchRequest, DispatchState, RetryPolicy, ScopePolicy,
+        };
+        use crate::sim::{parity_arms, DEMO_NOW_EPOCH_S};
+
+        let t0 = DEMO_NOW_EPOCH_S;
+        let cat = catalog();
+        let arms = parity_arms(); // join_attack + exfil armed
+        let scope = ScopePolicy::default();
+        let retry = RetryPolicy::default();
+        let mut state = DispatchState::default();
+
+        // Identify output (the discovery seam's shape): verified ports +
+        // probe-identified services for the crack target.
+        let identified = DiscoveredHost {
+            ip: "10.0.0.52".into(),
+            mac: None,
+            open_ports: vec![22, 23],
+            services: vec!["ssh".into(), "telnet".into()],
+        };
+        let ssh_params: HashMap<String, Value> = {
+            let mut m = HashMap::new();
+            m.insert("host".into(), Value::String("10.0.0.52".into()));
+            m.insert("port".into(), Value::from(22u64));
+            m.insert("wordlist".into(), Value::String("small".into()));
+            m
+        };
+        let ssh_req = || DispatchRequest {
+            action_id: "attack.bruteforce_ssh",
+            params: ssh_params.clone(),
+            ssid: None,
+            rssi: None,
+            open_ports: Some(&identified.open_ports),
+        };
+
+        // 1. Parent gate: the child is denied until identify succeeded
+        //    *for this target* — even with verified port state.
+        let denied = check(
+            &cat,
+            &arms,
+            &scope,
+            &retry,
+            &mut state,
+            ssh_req(),
+            t0,
+            30,
+            1_000,
+        );
+        assert!(
+            matches!(denied, Decision::Denied(ref r) if r.contains("has not succeeded")),
+            "parent gate holds before identify: {denied:?}"
+        );
+
+        // 2. Identify success unlocks the child (per-target parent).
+        state.note_success("attack.identify_services", "10.0.0.52", t0);
+        let allowed = check(
+            &cat,
+            &arms,
+            &scope,
+            &retry,
+            &mut state,
+            ssh_req(),
+            t0,
+            30,
+            1_000,
+        );
+        assert_eq!(allowed, Decision::Allowed, "identify unlocks the child");
+
+        // 3. The runner spends the gated input shape and cracks honestly.
+        let inner = FakeConnector::new(vec![("10.0.0.52", "ssh")]);
+        let conn: Arc<Mutex<dyn ServiceConnector>> = Arc::new(Mutex::new(inner));
+        let outcome = run_bruteforce(&cat, &conn, "attack.bruteforce_ssh", &ssh_params, None)
+            .expect("gated attack runs");
+        assert!(outcome.cracked);
+        assert_eq!(
+            outcome.credential.as_ref().map(|c| c.0.as_str()),
+            Some("pi"),
+            "credentials live in the books, not the bus"
+        );
+
+        // 4. The crack success unlocks the exfil child (any-of parents).
+        state.note_success("attack.bruteforce_ssh", "10.0.0.52", t0);
+        let mut exfil_params: HashMap<String, Value> = HashMap::new();
+        exfil_params.insert("host".into(), Value::String("10.0.0.52".into()));
+        exfil_params.insert(
+            "path".into(),
+            Value::String("/loot/data_stolen/ssh@10.0.0.52".into()),
+        );
+        exfil_params.insert("max_bytes".into(), Value::from(1_048_576u64));
+        let exfil = check(
+            &cat,
+            &arms,
+            &scope,
+            &retry,
+            &mut state,
+            DispatchRequest {
+                action_id: "attack.exfil_file",
+                params: exfil_params,
+                ssid: None,
+                rssi: None,
+                open_ports: None,
+            },
+            t0,
+            30,
+            1_000,
+        );
+        assert_eq!(exfil, Decision::Allowed, "any crack unlocks exfil");
+
+        // 5. A target with no crack stays gated: identify alone is not a
+        //    credential — exfil's any-of parents are all bruteforces.
+        let mut state2 = DispatchState::default();
+        state2.note_success("attack.identify_services", "10.0.0.20", t0);
+        let mut exfil2: HashMap<String, Value> = HashMap::new();
+        exfil2.insert("host".into(), Value::String("10.0.0.20".into()));
+        exfil2.insert("path".into(), Value::String("/loot/data_stolen/x".into()));
+        exfil2.insert("max_bytes".into(), Value::from(1024u64));
+        let denied2 = check(
+            &cat,
+            &arms,
+            &scope,
+            &retry,
+            &mut state2,
+            DispatchRequest {
+                action_id: "attack.exfil_file",
+                params: exfil2,
+                ssid: None,
+                rssi: None,
+                open_ports: None,
+            },
+            t0,
+            30,
+            1_000,
+        );
+        assert!(
+            matches!(denied2, Decision::Denied(_)),
+            "identify alone must not unlock exfil: {denied2:?}"
+        );
+    }
 }
