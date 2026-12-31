@@ -4,8 +4,9 @@
 //! pre-scan gating (decaying blacklist + hop schedule, [`crate::prescan`])
 //! → PMF-aware lever work through the radio-driver seam
 //! ([`crate::radio::RadioDriver`]) → verified acceptance (§8.3, no
-//! false-positive XP) → durable manifests → async crack-sync (injected
-//! oracle; real backends land in M2) → reward/pet events (§8.7).
+//! false-positive XP) → durable manifests → async crack-sync (§8.5
+//! backend pipeline: wpa-sec / potfile / manual, injected via
+//! [`crate::crack_sync::CrackBackend`]) → reward/pet events (§8.7).
 //!
 //! Headless by construction (§9-M1 exit criterion): the clock, the radio
 //! driver, and the crack outcome are all injected, and every surface is a
@@ -23,11 +24,12 @@
 use std::path::{Path, PathBuf};
 
 use crate::catalog::Catalog;
+use crate::crack_sync::{CrackBackend, CrackOutcome};
 use crate::dispatch::{
     self, Arms, Decision, DispatchRequest, DispatchState, RetryPolicy, ScopePolicy,
 };
 use crate::event_bus::{EngineEvent, EventBus};
-use crate::manifest::{CaptureQuality, ManifestState, ManifestStore};
+use crate::manifest::{CaptureQuality, ManifestEntry, ManifestState, ManifestStore};
 use crate::prescan::{hop_schedule, prescan_gate, Blacklist, ChannelPolicy, GateDecision};
 use crate::radio::{accept_capture, RadioDriver};
 use crate::rewards::XP_PER_CRACK;
@@ -126,10 +128,11 @@ impl CaptureEngine {
     }
 
     /// Run one capture epoch at `now`. `driver` is the monitor-mode radio
-    /// seam; `oracle` stands in for the async crack-sync backends (M2).
-    /// Publishes typed events on `bus`; persists §8.8 artifacts when
-    /// [`CaptureConfig::state_dir`] is set. Scan failure is fail-closed:
-    /// the epoch ends and nothing downstream may run without a scan view.
+    /// seam; `oracle` is the crack-sync seam (§8.5: the backend pipeline —
+    /// wpa-sec / potfile / manual, offline-first). Publishes typed events
+    /// on `bus`; persists §8.8 artifacts when [`CaptureConfig::state_dir`]
+    /// is set. Scan failure is fail-closed: the epoch ends and nothing
+    /// downstream may run without a scan view.
     #[allow(clippy::too_many_arguments)]
     pub fn epoch(
         &mut self,
@@ -140,7 +143,7 @@ impl CaptureEngine {
         cfg: &CaptureConfig,
         now: u64,
         driver: &mut dyn RadioDriver,
-        oracle: &dyn Fn(&str) -> bool,
+        oracle: &mut dyn CrackBackend,
         bus: &mut EventBus,
     ) -> Result<CaptureEpochReport, String> {
         let mut report = CaptureEpochReport::default();
@@ -243,34 +246,45 @@ impl CaptureEngine {
             }
         }
 
-        // 3. Crack-sync phase: the injected oracle stands in for the async
-        //    backends (wpa-sec/potfile/manual, M2). A negative sync result
-        //    leaves the entry Submitted — retried next epoch (replay, not
-        //    loss). Only verified, crackable material is ever queued.
-        let submitted: Vec<String> = self
+        // 3. Crack-sync phase (§8.5): the injected backend pipeline
+        //    answers in-flight rows — offline-first, fail closed (a
+        //    pending/negative result leaves the entry Submitted, retried
+        //    next epoch: replay, not loss). Confirmed cracks are recorded
+        //    with their PSK and flow to reward/pet events exactly once,
+        //    with the answering backend's provenance on the event.
+        let submitted: Vec<ManifestEntry> = self
             .manifest
             .iter()
             .filter(|e| e.state == ManifestState::Submitted)
-            .map(|e| e.bssid.clone())
+            .cloned()
             .collect();
-        for bssid in submitted {
-            let cracked = oracle(&bssid);
+        for entry in submitted {
+            let outcome = oracle.check(&entry, now);
+            let (cracked, backend) = match &outcome {
+                CrackOutcome::Cracked { backend, .. } => (true, *backend),
+                CrackOutcome::Pending { backend } => (false, *backend),
+                CrackOutcome::Negative { backend } => (false, *backend),
+            };
             bus.publish(EngineEvent::CrackSync {
-                bssid: bssid.clone(),
+                bssid: entry.bssid.clone(),
                 cracked,
+                backend: backend.to_string(),
             });
-            if cracked && self.manifest.mark_cracked(&bssid, now).is_ok() {
+            if cracked && self.manifest.mark_cracked(&entry.bssid, now).is_ok() {
+                if let CrackOutcome::Cracked { psk: Some(psk), .. } = &outcome {
+                    let _ = self.manifest.set_psk(&entry.bssid, psk);
+                }
                 report.cracked += 1;
                 report.xp_delta += XP_PER_CRACK;
                 self.xp += XP_PER_CRACK;
                 self.cracked_count += 1;
                 let ssid = self
                     .manifest
-                    .get(&bssid)
+                    .get(&entry.bssid)
                     .map(|e| e.ssid.clone())
                     .unwrap_or_default();
                 bus.publish(EngineEvent::Reward {
-                    bssid: bssid.clone(),
+                    bssid: entry.bssid.clone(),
                     delta: XP_PER_CRACK,
                 });
                 bus.publish(EngineEvent::PetXp {
@@ -367,6 +381,7 @@ impl CaptureEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::crack_sync::ClosureBackend;
     use crate::sim::{demo_aps, demo_arms, FakeAp, FakeRadioDriver, DEMO_NOW_EPOCH_S};
     use crate::state_store::StateStore;
 
@@ -405,7 +420,7 @@ mod tests {
         };
         let store = StateStore::new(&root);
         let aps = demo_aps();
-        let oracle = demo_oracle(&aps);
+        let mut oracle = ClosureBackend(demo_oracle(&aps));
 
         let mut driver = FakeRadioDriver::new(aps.clone());
         let mut engine = CaptureEngine::new();
@@ -425,7 +440,7 @@ mod tests {
                     &cfg,
                     now,
                     &mut driver,
-                    &oracle,
+                    &mut oracle,
                     &mut bus,
                 )
                 .expect("epoch ok");
@@ -470,7 +485,7 @@ mod tests {
     fn multi_epoch_loop_never_double_counts_cracks() {
         let catalog = Catalog::load_generated().expect("generated catalog");
         let aps = demo_aps();
-        let oracle = demo_oracle(&aps);
+        let mut oracle = ClosureBackend(demo_oracle(&aps));
         let mut driver = FakeRadioDriver::new(aps.clone());
         let mut engine = CaptureEngine::new();
         let mut bus = EventBus::new();
@@ -485,7 +500,7 @@ mod tests {
                 &cfg,
                 T0,
                 &mut driver,
-                &oracle,
+                &mut oracle,
                 &mut bus,
             )
             .expect("epoch 1");
@@ -503,7 +518,7 @@ mod tests {
                     &cfg,
                     now,
                     &mut driver,
-                    &oracle,
+                    &mut oracle,
                     &mut bus,
                 )
                 .expect("idle epoch");
@@ -549,7 +564,7 @@ mod tests {
         };
         let store = StateStore::new(&root);
         let aps = demo_aps();
-        let oracle = demo_oracle(&aps);
+        let mut oracle = ClosureBackend(demo_oracle(&aps));
 
         // Boot 1: one epoch, then "power loss".
         let mut driver = FakeRadioDriver::new(aps.clone());
@@ -564,7 +579,7 @@ mod tests {
                 &cfg,
                 T0,
                 &mut driver,
-                &oracle,
+                &mut oracle,
                 &mut bus,
             )
             .expect("boot-1 epoch");
@@ -589,7 +604,7 @@ mod tests {
                 &cfg,
                 T0 + 300,
                 &mut driver2,
-                &oracle,
+                &mut oracle,
                 &mut bus2,
             )
             .expect("boot-2 epoch");
@@ -650,17 +665,17 @@ mod tests {
             crackable: true,
         };
         aps.push(ghost.clone());
-        let oracle = demo_oracle(&aps);
+        let mut oracle = ClosureBackend(demo_oracle(&aps));
         let dead = vec![ghost.bssid.clone()];
 
         // Boot 1: strikes land over two epochs, then the BSS goes hot.
         let mut driver = FakeRadioDriver::with_dead_bssids(aps.clone(), dead.clone());
         let mut engine = CaptureEngine::new();
         let mut bus = EventBus::new();
-        let step = |engine: &mut CaptureEngine,
-                    driver: &mut FakeRadioDriver,
-                    bus: &mut EventBus,
-                    now: u64| {
+        let mut step = |engine: &mut CaptureEngine,
+                        driver: &mut FakeRadioDriver,
+                        bus: &mut EventBus,
+                        now: u64| {
             engine
                 .epoch(
                     &catalog,
@@ -670,7 +685,7 @@ mod tests {
                     &cfg,
                     now,
                     driver,
-                    &oracle,
+                    &mut oracle,
                     bus,
                 )
                 .expect("epoch ok")

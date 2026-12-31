@@ -12,6 +12,7 @@
 
 use crate::capture_engine::{CaptureConfig, CaptureEngine};
 use crate::catalog::Catalog;
+use crate::crack_sync::ClosureBackend;
 use crate::dispatch::{
     self, Arms, Decision, DispatchRequest, DispatchState, RetryPolicy, ScopePolicy,
 };
@@ -273,7 +274,8 @@ pub fn run_scripted_hunt(catalog: &Catalog, aps: &[FakeAp]) -> SimOutput {
     let mut engine = CaptureEngine::new();
     let mut driver = FakeRadioDriver::new(aps.to_vec());
     let cfg = CaptureConfig::default();
-    let oracle = |bssid: &str| aps.iter().any(|a| a.bssid == bssid && a.crackable);
+    let mut oracle =
+        ClosureBackend(|bssid: &str| aps.iter().any(|a| a.bssid == bssid && a.crackable));
     let report = engine
         .epoch(
             catalog,
@@ -283,7 +285,7 @@ pub fn run_scripted_hunt(catalog: &Catalog, aps: &[FakeAp]) -> SimOutput {
             &cfg,
             now,
             &mut driver,
-            &oracle,
+            &mut oracle,
             &mut bus,
         )
         .expect("scripted hunt epoch");
@@ -1097,6 +1099,7 @@ mod tests {
             bus.publish(EngineEvent::CrackSync {
                 bssid: bssid.clone(),
                 cracked,
+                backend: "potfile".into(),
             });
             if cracked && working.mark_cracked(bssid, DEMO_NOW_EPOCH_S + 1).is_ok() {
                 bus.publish(EngineEvent::Reward {

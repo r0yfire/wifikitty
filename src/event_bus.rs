@@ -59,6 +59,10 @@ pub enum EngineEvent {
     CrackSync {
         bssid: String,
         cracked: bool,
+        /// Which crack-sync backend produced this result (§8.5:
+        /// "wpa-sec" | "potfile" | "manual" | …) — provenance for the
+        /// reward loop and the audit trail.
+        backend: String,
     },
     Reward {
         bssid: String,
@@ -319,6 +323,7 @@ mod tests {
             EngineEvent::CrackSync {
                 bssid: "b".into(),
                 cracked: true,
+                backend: "wpa-sec".into(),
             },
             EngineEvent::Reward {
                 bssid: "b".into(),

@@ -36,7 +36,7 @@ pub struct KillFeedEntry {
 }
 
 /// The reward/pet consumer: accrues XP + kill-feed from engine events.
-#[derive(Debug, Default, PartialEq)]
+#[derive(Debug, Default, Clone, PartialEq)]
 pub struct RewardLedger {
     /// Pet XP accrued from [`EngineEvent::PetXp`] awards (§8.7).
     pub xp: i32,

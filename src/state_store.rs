@@ -124,6 +124,12 @@ impl StateStore {
         self.root.join("manifests").join("manifests.jsonl")
     }
 
+    /// §8.8 `potfile/`: the local cracked pool (sensitive — the secrets
+    /// hygiene rules apply; the audit path redacts PSK-like fields).
+    pub fn potfile_path(&self) -> PathBuf {
+        self.root.join("potfile").join("potfile.txt")
+    }
+
     /// Persist the manifest store under the §8.8 root.
     pub fn save_manifests(&self, store: &ManifestStore) -> Result<(), String> {
         store.save_to_path(&self.manifests_path())

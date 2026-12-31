@@ -54,6 +54,12 @@ pub struct ManifestEntry {
     pub state: ManifestState,
     pub first_seen_epoch_s: u64,
     pub updated_epoch_s: u64,
+    /// The confirmed PSK once a crack-sync backend has cracked this
+    /// target (§8.5; pwnagotchi `show_pwd`/crackedpwd precedent).
+    /// Sensitive — §8.8 hygiene rules apply and the audit path redacts
+    /// it. `serde(default)` keeps pre-M2 JSONL lines loadable.
+    #[serde(default)]
+    pub psk: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -159,6 +165,7 @@ impl ManifestStore {
             state: ManifestState::Captured,
             first_seen_epoch_s: now_epoch_s,
             updated_epoch_s: now_epoch_s,
+            psk: None,
         });
         CaptureOutcome::New
     }
@@ -197,6 +204,25 @@ impl ManifestStore {
 
     pub fn mark_cracked(&mut self, bssid: &str, now_epoch_s: u64) -> Result<(), String> {
         self.transition(bssid, ManifestState::Cracked, now_epoch_s)
+    }
+
+    /// Record the confirmed PSK for a cracked target (a crack-sync
+    /// backend's output, §8.5). Valid only on Cracked rows — the PSK is
+    /// the crack *result*, and only a confirmed crack produces one.
+    pub fn set_psk(&mut self, bssid: &str, psk: &str) -> Result<(), String> {
+        let entry = self
+            .entries
+            .iter_mut()
+            .find(|e| e.bssid == bssid)
+            .ok_or_else(|| format!("unknown bssid {bssid}"))?;
+        if entry.state != ManifestState::Cracked {
+            return Err(format!(
+                "psk requires a cracked row, {bssid} is {:?}",
+                entry.state
+            ));
+        }
+        entry.psk = Some(psk.to_string());
+        Ok(())
     }
 
     /// Serialize as JSONL (one entry per line) for durable persistence.
@@ -373,6 +399,31 @@ mod tests {
         assert_eq!(json["hashcat_mode"], 22000);
         assert_eq!(json["crackable"], true);
         assert_eq!(json["pcap_path"], "/captures/home.pcap");
+    }
+
+    /// §8.5 crack-result contract: the confirmed PSK rides the durable
+    /// manifest (crackedpwd parity), only on Cracked rows, and pre-M2
+    /// JSONL lines without the field still load (schema evolves additively).
+    #[test]
+    fn cracked_psk_persists_and_old_lines_stay_loadable() {
+        let mut s = ManifestStore::new();
+        s.record_capture(B1, "home", 6, false, CaptureQuality::Eapol, 100);
+        s.mark_submitted(B1, 200).expect("captured -> submitted");
+        // PSK requires a confirmed crack — never on Submitted rows.
+        assert!(s.set_psk(B1, "hunter2").is_err());
+        s.mark_cracked(B1, 300).expect("submitted -> cracked");
+        assert!(s.set_psk(B1, "hunter2").is_ok());
+        assert_eq!(s.get(B1).unwrap().psk.as_deref(), Some("hunter2"));
+
+        let text = s.to_jsonl();
+        let parsed = ManifestStore::from_jsonl(&text).expect("roundtrip");
+        assert_eq!(parsed.get(B1).unwrap().psk.as_deref(), Some("hunter2"));
+
+        // Pre-M2 line (no psk field) loads with psk = None — additive
+        // schema change, replay stays safe.
+        let legacy = "{\"bssid\":\"02:00:00:00:00:09\",\"ssid\":\"old\",\"channel\":1,\"pmf\":false,\"quality\":\"eapol\",\"state\":\"cracked\",\"first_seen_epoch_s\":1,\"updated_epoch_s\":2}\n";
+        let loaded = ManifestStore::from_jsonl(legacy).expect("legacy line loads");
+        assert_eq!(loaded.get("02:00:00:00:00:09").unwrap().psk, None);
     }
 
     /// §8.8 durable-manifest contract: states + grading survive the

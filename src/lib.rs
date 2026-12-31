@@ -12,6 +12,7 @@
 
 pub mod capture_engine;
 pub mod catalog;
+pub mod crack_sync;
 pub mod dispatch;
 pub mod engine;
 pub mod event_bus;

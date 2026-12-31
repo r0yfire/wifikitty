@@ -12,6 +12,7 @@ use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 use wifikitty::capture_engine::{CaptureConfig, CaptureEngine};
 use wifikitty::catalog::Catalog;
+use wifikitty::crack_sync::ClosureBackend;
 use wifikitty::dispatch::{RetryPolicy, ScopePolicy};
 use wifikitty::engine::{demo_oracle, EngineConfig, Orchestrator, DEFAULT_SCAN_INTERVAL_S};
 use wifikitty::event_bus::{EngineEvent, EventBus};
@@ -250,7 +251,8 @@ fn cmd_capture() -> ExitCode {
     let arms = sim::demo_arms();
     let scope = ScopePolicy::default();
     let retry = RetryPolicy::default();
-    let oracle = |bssid: &str| aps.iter().any(|a| a.bssid == bssid && a.crackable);
+    let mut oracle =
+        ClosureBackend(|bssid: &str| aps.iter().any(|a| a.bssid == bssid && a.crackable));
     let t0 = sim::DEMO_NOW_EPOCH_S;
 
     // Boot 1: two epochs, persisting after each.
@@ -267,7 +269,7 @@ fn cmd_capture() -> ExitCode {
             &cfg,
             now,
             &mut driver,
-            &oracle,
+            &mut oracle,
             &mut bus,
         ) {
             Ok(r) => reports.push(r),
@@ -293,7 +295,7 @@ fn cmd_capture() -> ExitCode {
         &cfg,
         t0 + 2_000,
         &mut driver2,
-        &oracle,
+        &mut oracle,
         &mut bus2,
     ) {
         Ok(r) => r,
