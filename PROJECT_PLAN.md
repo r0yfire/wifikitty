@@ -182,6 +182,14 @@ wifikitty/
   under pytest.
 - Simulation harness for radio behavior (fake AP/client/cracker backends) so
   CI never needs hardware.
+- **Contract (wiring) tests are mandatory (owner directive 2026-12-31):**
+  every producer→consumer seam is tested across the seam, not just each half
+  in isolation — catalog codegen→Rust `ActionSpec` + Python SDK;
+  radio-driver→capture acceptance→manifests; engine events→reward/pet
+  consumers; manifests→crack-sync backends→composite reward;
+  identify/services→attack gating inputs; plugin SDK↔plugin host dispatch;
+  pet state→e-ink face rendering. Contract tests run on the host under
+  `cargo test` + `pytest` and are enforced in CI.
 - Conventional commits; scoped PRs; every non-obvious decision gets an ADR
   (`docs/adr/NNNN-title.md`) with status/context/decision/consequences.
 - Docs-as-code: `docs/architecture.md`, `docs/security-model.md`,
@@ -385,3 +393,17 @@ milestone's exit criteria.
 - **Legal framing:** deauth/association/cracking on networks you don't own —
   authorize via arms + scope lists at provisioning (wifi-sapper precedent);
   README + SECURITY.md carry the authorized-use note.
+
+## 11. Carry-forward ledger (active)
+
+> Maintained per owner directive 2026-12-31: deferred/outstanding items live
+> here; update at every checkpoint; remove an item only when completed with
+> evidence (the closing commit/PR or test run is the evidence).
+
+| # | Item | Status | Closure evidence |
+|---|------|--------|------------------|
+| 1 | Pi Zero W dwc2 peripheral gadget does not enumerate (RNDIS); SD provisioned (trixie armhf, cloud-init user `pi`); device scripts staged in a session temp dir — promote into repo `tools/pi/` first | OPEN — due at pi-final-acceptance (deferred by owner 2026-12-30) | — |
+| 2 | ARMv6 release binary built + staged (`target/arm-unknown-linux-gnueabihf/release/wifikitty`); on-device deployment + smoke tests pending | OPEN — pi-final-acceptance | — |
+| 3 | Bjorn parity follow-up program (docs/bjorn-parity.md §3): radio M1, driver I/O, plugin host IPC | OPEN — m1–m3 phases | — |
+| 4 | Contract/wiring test coverage for producer→consumer seams (§7 policy) | OPEN — every milestone phase | — |
+| 5 | Old SHA-256 `.git` backup + SHA-1 mirror in session temp dirs | OPEN — delete after owner confirms (remote + local authoritative at d089fd9) | — |
