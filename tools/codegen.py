@@ -136,6 +136,16 @@ def validate_action(raw: Any, source: str) -> dict[str, Any]:
         if value is not None and not isinstance(value, str):
             fail(f"{source}: {key} must be a string or null")
 
+    # Risk-tier enforcement (ADR-0002, m5 audit): a high-risk action must
+    # declare its capability arm — default-off arming is the buttonless
+    # device's safety contract (the Rust validator and the SDK loader
+    # enforce the same rule at their own layers).
+    if raw["risk_tier"] == "high" and not raw.get("arm_required"):
+        fail(
+            f"{source}: high-risk action {action_id} must declare arm_required "
+            "(default-off capability arming)"
+        )
+
     parents_raw = raw.get("parents", [])
     if not isinstance(parents_raw, list) or not all(isinstance(p, str) for p in parents_raw):
         fail(f"{source}: parents must be a list of strings")

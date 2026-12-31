@@ -141,6 +141,7 @@ def test_dummy_action_validates_end_to_end(tmp_path: Path) -> None:
         "id": "probe.dummy_child",
         "version": "0.1.0",
         "risk_tier": "high",
+        "arm_required": "test_arm",
         "parent": "probe.dummy_parent",
         "ports": [22],
         "timeout_s": 300,
@@ -163,3 +164,19 @@ def test_bad_risk_tier_rejected(tmp_path: Path) -> None:
     path = _write_catalog(tmp_path, [action])
     with pytest.raises(CatalogError, match="risk_tier"):
         load_catalog(path)
+
+
+def test_high_risk_requires_arm(tmp_path: Path) -> None:
+    """Risk-tier enforcement (ADR-0002, m5 audit): a high-risk action
+    must declare its capability arm — the SDK loader rejects the unarmed
+    variant (mirroring codegen + the Rust validator), accepts it once
+    armed, and the generated catalog satisfies the rule throughout."""
+    unarmed = {"id": "a.b", "version": "0.1.0", "risk_tier": "high"}
+    with pytest.raises(CatalogError, match="arm_required"):
+        load_catalog(_write_catalog(tmp_path, [unarmed]))
+    armed = {**unarmed, "arm_required": "test_arm"}
+    spec = load_catalog(_write_catalog(tmp_path, [armed]))["a.b"]
+    assert spec.arm_required == "test_arm"
+    # Low/medium risk stay arm-optional (passive capture lever).
+    passive = {"id": "a.c", "version": "0.1.0", "risk_tier": "low"}
+    assert load_catalog(_write_catalog(tmp_path, [passive]))["a.c"].arm_required is None

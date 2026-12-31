@@ -113,6 +113,17 @@ impl ActionSpec {
                 self.id, self.timeout_s
             ));
         }
+        // Risk-tier enforcement (m5 audit, ADR-0002): a high-risk action
+        // must declare its capability arm — default-off arming is the
+        // buttonless device's safety contract, and the tier is what makes
+        // the contract mandatory (an unarmed high-risk action can never
+        // ship with CI green).
+        if self.risk_tier == RiskTier::High && self.arm_required.is_none() {
+            return Err(format!(
+                "action {} is high-risk but declares no arm_required (default-off capability arming)",
+                self.id
+            ));
+        }
         let mut seen_ports: HashSet<u16> = HashSet::new();
         for p in &self.ports {
             if *p == 0 {
@@ -221,6 +232,38 @@ mod tests {
         );
     }
 
+    /// Risk-tier enforcement (m5 audit, ADR-0002): every high-risk action
+    /// in the generated catalog declares its capability arm — the
+    /// validator makes the default-off arming contract mandatory, so an
+    /// unarmed high-risk action can never ship with CI green.
+    #[test]
+    fn high_risk_actions_require_an_arm() {
+        let catalog = Catalog::load_generated().expect("generated catalog");
+        let high: Vec<_> = catalog
+            .actions
+            .iter()
+            .filter(|a| a.risk_tier == RiskTier::High)
+            .collect();
+        assert!(
+            !high.is_empty(),
+            "fixture sanity: the catalog has high-risk actions"
+        );
+        for a in high {
+            assert!(
+                a.arm_required.is_some(),
+                "action {} is high-risk but unarmed",
+                a.id
+            );
+        }
+        // The validator rejects the unarmed variant directly (and accepts
+        // it once the arm is declared).
+        let mut s = spec("x");
+        s.risk_tier = RiskTier::High;
+        assert!(s.validate().is_err(), "unarmed high-risk must be rejected");
+        s.arm_required = Some("test_arm".into());
+        assert!(s.validate().is_ok(), "armed high-risk must validate");
+    }
+
     #[test]
     fn duplicate_ids_rejected() {
         let catalog = Catalog {
@@ -287,6 +330,7 @@ mod tests {
                     "version": "0.1.0",
                     "description": "dummy gated child",
                     "risk_tier": "high",
+                    "arm_required": "test_arm",
                     "parent": "probe.dummy_parent",
                     "ports": [22],
                     "timeout_s": 300

@@ -78,6 +78,13 @@ def _parse_action(raw: Any) -> ActionSpec:
     risk = str(raw["risk_tier"])
     if risk not in _RISK_TIERS:
         raise CatalogError(f"action '{raw['id']}': unknown risk_tier '{risk}'")
+    # Risk-tier enforcement (ADR-0002, m5 audit): mirrors the Rust
+    # validator + codegen — a high-risk action must declare its arm.
+    if risk == "high" and not raw.get("arm_required"):
+        raise CatalogError(
+            f"action '{raw['id']}': high-risk action must declare arm_required "
+            "(default-off capability arming)"
+        )
     return ActionSpec(
         id=str(raw["id"]),
         version=str(raw["version"]),

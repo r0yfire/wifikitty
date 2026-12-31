@@ -115,8 +115,11 @@ pub struct CaptureEngine {
     /// provisioning wires user overrides (M5); the default is the shipped
     /// constant set and is contract-tested against the example config.
     pub weights: RewardWeights,
-    /// Dispatch bookkeeping (rate/cooldown) — per-run by design: cooldowns
-    /// are tactical and short-lived, unlike manifest/blacklist records.
+    /// Dispatch enforcement bookkeeping (rate windows, daily counts,
+    /// per-target parent gating, retry cooldowns) — durable across
+    /// restarts (§8.8 `state/dispatch_state.json`, m5 enforcement audit):
+    /// a reboot never resets the daily transmit budget or short-circuits
+    /// a cooldown on a buttonless device.
     dispatch_state: DispatchState,
     /// Capture XP booked by this engine (persists via [`EngineState`]).
     pub xp: i32,
@@ -147,12 +150,16 @@ impl CaptureEngine {
             Some(s) => (s.xp, s.cracked_count),
             None => (0, 0),
         };
+        // Dispatch enforcement bookkeeping reloads too (m5 enforcement
+        // audit): the daily budget and cooldowns outlive the reboot.
+        let dispatch_state = store.load_dispatch_state()?.unwrap_or_default();
         Ok(Self {
             manifest,
             blacklist,
             backoff,
             bandit,
             genes,
+            dispatch_state,
             xp,
             cracked_count,
             ..Self::default()
@@ -524,6 +531,9 @@ impl CaptureEngine {
             cracked_count: self.cracked_count,
         };
         store.save_state(&state)?;
+        // §8.8 durability of the enforcement bookkeeping (m5 audit):
+        // rate windows + daily counts + cooldowns survive the epoch.
+        store.save_dispatch_state(&self.dispatch_state)?;
         for event in bus.events_since(self.audited_upto) {
             store.audit(event)?;
         }
@@ -789,6 +799,65 @@ mod tests {
                 "audit tail must match the post-restart bus"
             );
         }
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// §7 seam contract (m5 enforcement audit): the capture engine's
+    /// dispatch enforcement bookkeeping is durable — an epoch's spent
+    /// rate/daily counters survive [`CaptureEngine::load`], so a reboot
+    /// never resets the daily transmit budget (the engine-level denial
+    /// semantics are pinned in `engine.rs`; this pins the capture-side
+    /// wiring: engine → §8.8 store → engine).
+    #[test]
+    fn dispatch_enforcement_bookkeeping_durable_across_restart() {
+        let catalog = Catalog::load_generated().expect("generated catalog");
+        let root = temp_root("dispatch-durable");
+        let cfg = CaptureConfig {
+            state_dir: Some(root.clone()),
+            ..Default::default()
+        };
+        let aps = demo_aps();
+        let mut oracle = ClosureBackend(demo_oracle(&aps));
+
+        // Boot 1: one epoch — the gate spends rate/daily budget per
+        // dispatched lever action; then "power loss".
+        let mut driver = FakeRadioDriver::new(aps.clone());
+        let mut engine = CaptureEngine::new();
+        let mut bus = EventBus::new();
+        engine
+            .epoch(
+                &catalog,
+                &demo_arms(),
+                &ScopePolicy::default(),
+                &RetryPolicy::default(),
+                &cfg,
+                T0,
+                &mut driver,
+                &mut oracle,
+                &mut bus,
+            )
+            .expect("boot-1 epoch");
+        let spent_daily = engine.dispatch_state.daily_counts.clone();
+        let spent_windows = engine.dispatch_state.rate_windows.clone();
+        assert!(
+            !spent_daily.is_empty(),
+            "the epoch dispatched through the gate (budget spent)"
+        );
+        assert!(!spent_windows.is_empty(), "rate windows recorded");
+        drop(engine);
+        drop(bus);
+
+        // Boot 2: the enforcement bookkeeping reloads intact — a reboot
+        // never resets the daily budget or short-circuits a cooldown.
+        let reloaded = CaptureEngine::load(&root).expect("resume");
+        assert_eq!(
+            reloaded.dispatch_state.daily_counts, spent_daily,
+            "daily counts survived the reboot"
+        );
+        assert_eq!(
+            reloaded.dispatch_state.rate_windows, spent_windows,
+            "rate windows survived the reboot"
+        );
         std::fs::remove_dir_all(&root).ok();
     }
 

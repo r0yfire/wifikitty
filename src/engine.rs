@@ -14,7 +14,7 @@
 //! inputs without touching the loop.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use crate::attack::{run_bruteforce, ServiceConnector};
@@ -158,6 +158,22 @@ pub struct Orchestrator {
 impl Orchestrator {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Resume after restart (§8.8 durability): the dispatch enforcement
+    /// bookkeeping — rate windows, daily counts, per-target parent-gating
+    /// successes, retry cooldowns — reloads from the data root, so a
+    /// reboot never resets the daily transmit budget or short-circuits a
+    /// cooldown on a buttonless device. Fail closed: a corrupt record is
+    /// an error, never a silent reset. First boot (no file) is a no-op.
+    /// The engine's *books* (cracked set, XP, loot) are a separate resume
+    /// story (carry-forward: device-daemon resume, §11 ledger).
+    pub fn resume_dispatch(&mut self, root: &Path) -> Result<(), String> {
+        let store = store_at(root);
+        if let Some(state) = store.load_dispatch_state()? {
+            self.state = state;
+        }
+        Ok(())
     }
 
     /// Run one orchestrator epoch at `now`. All side effects arrive
@@ -522,6 +538,10 @@ impl Orchestrator {
                 cracked_count: self.cracked.len(),
             };
             store.save_state(&state)?;
+            // §8.8 durability of the enforcement bookkeeping: rate
+            // windows, daily counts, parent-gating successes and retry
+            // cooldowns survive the epoch — and the reboot (m5 audit).
+            store.save_dispatch_state(&self.state)?;
             for event in bus.events_since(self.audited_upto) {
                 store.audit(event)?;
             }
@@ -1247,6 +1267,176 @@ mod tests {
             "low battery does not pause"
         );
         assert_eq!(orch.cracked.len(), 3, "low battery still cracks");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// §7 seam contract (m5 enforcement audit): the dispatch enforcement
+    /// bookkeeping survives the reboot — a resumed engine's daily budget
+    /// is still spent, so the rescan epoch is denied exactly as the
+    /// pre-reboot engine denies it, while a fresh (non-resumed) engine
+    /// would dispatch. A buttonless device can no longer outlive its
+    /// daily transmit budget by rebooting.
+    #[test]
+    fn daily_budget_enforcement_survives_restart() {
+        let catalog = Catalog::load_generated().expect("generated catalog");
+        let root = temp_root("dispatch-budget-restart");
+        let cfg = EngineConfig {
+            state_dir: Some(root.clone()),
+            daily_budget: 1, // every action gets exactly one dispatch per day
+            rate_limit_per_min: 100,
+            ..EngineConfig::default()
+        };
+        let hosts = demo_hosts();
+        let connector: Arc<Mutex<dyn ServiceConnector>> =
+            Arc::new(Mutex::new(crate::sim::DemoConnector));
+        let exfil_source = crate::sim::DemoExfilSource;
+        let store = LootStore::new(&root);
+        let io = EngineIo {
+            hosts: &hosts,
+            connector: &connector,
+            exfil_source: &exfil_source,
+            store: &store,
+            power: PowerState::OnAc,
+        };
+        let arms = parity_arms();
+        let retry = RetryPolicy::default();
+        let denied_by_budget = |events: &[EngineEvent]| {
+            events.iter().any(|e| {
+                matches!(
+                    e,
+                    EngineEvent::DispatchDenied { action, reason }
+                        if action == "network.discover_hosts" && reason.contains("daily budget")
+                )
+            })
+        };
+
+        // Engine A: epoch 1 spends the discovery budget; the rescan
+        // epoch is denied by the spent counter.
+        let mut a = Orchestrator::new();
+        a.join = JoinState::joined("mesh-home");
+        let mut bus_a = EventBus::new();
+        a.step(&catalog, &arms, &scope(), &retry, &cfg, T0, &io, &mut bus_a)
+            .expect("epoch 1");
+        a.step(
+            &catalog,
+            &arms,
+            &scope(),
+            &retry,
+            &cfg,
+            T0 + DEFAULT_SCAN_INTERVAL_S + 1,
+            &io,
+            &mut bus_a,
+        )
+        .expect("epoch 2");
+        assert!(
+            denied_by_budget(bus_a.events()),
+            "epoch 2 rescan denied by the spent daily budget"
+        );
+
+        // Engine B: fresh in-memory state, resumed from the §8.8 root —
+        // the budget is still spent (a reboot never resets it).
+        let mut b = Orchestrator::new();
+        b.join = JoinState::joined("mesh-home");
+        b.resume_dispatch(&root).expect("resume");
+        let mut bus_b = EventBus::new();
+        b.step(
+            &catalog,
+            &arms,
+            &scope(),
+            &retry,
+            &cfg,
+            T0 + 2 * DEFAULT_SCAN_INTERVAL_S + 2,
+            &io,
+            &mut bus_b,
+        )
+        .expect("epoch B");
+        assert!(
+            denied_by_budget(bus_b.events()),
+            "resumed engine still denied — the durable book enforces"
+        );
+
+        // Control: a fresh engine with no resume dispatches the scan —
+        // the denials above are the restored bookkeeping, not the clock.
+        let mut c = Orchestrator::new();
+        c.join = JoinState::joined("mesh-home");
+        let mut bus_c = EventBus::new();
+        c.step(&catalog, &arms, &scope(), &retry, &cfg, T0, &io, &mut bus_c)
+            .expect("epoch C");
+        assert!(
+            !denied_by_budget(bus_c.events()),
+            "fresh engine dispatches (the denial is the restored budget)"
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// §7 seam contract (m5 enforcement audit): the outcome-aware retry
+    /// cooldown survives the reboot too — a recorded failure holds its
+    /// (action, target) pair past the restart, and the held denial is
+    /// audible (DispatchDenied), never silent.
+    #[test]
+    fn failed_cooldown_survives_restart() {
+        let catalog = Catalog::load_generated().expect("generated catalog");
+        let root = temp_root("cooldown-restart");
+        let cfg = EngineConfig {
+            state_dir: Some(root.clone()),
+            ..EngineConfig::default()
+        };
+        let hosts = demo_hosts();
+        let connector: Arc<Mutex<dyn ServiceConnector>> =
+            Arc::new(Mutex::new(crate::sim::DemoConnector));
+        let exfil_source = crate::sim::DemoExfilSource;
+        let store = LootStore::new(&root);
+        let io = EngineIo {
+            hosts: &hosts,
+            connector: &connector,
+            exfil_source: &exfil_source,
+            store: &store,
+            power: PowerState::OnAc,
+        };
+        let arms = parity_arms();
+        let retry = RetryPolicy::default(); // 600 s failed cooldown
+        let ssh_in_cooldown = |events: &[EngineEvent]| {
+            events.iter().any(|e| {
+                matches!(
+                    e,
+                    EngineEvent::DispatchDenied { action, reason }
+                        if action == "attack.bruteforce_ssh" && reason.contains("cooldown")
+                )
+            })
+        };
+
+        // Engine A: a failure recorded on the ssh target just before the
+        // epoch holds the sweep's ssh attempt in cooldown.
+        let mut a = Orchestrator::new();
+        a.join = JoinState::joined("mesh-home");
+        a.state
+            .note_failure("attack.bruteforce_ssh", "10.0.0.52", T0);
+        let mut bus_a = EventBus::new();
+        a.step(&catalog, &arms, &scope(), &retry, &cfg, T0, &io, &mut bus_a)
+            .expect("epoch");
+        assert!(ssh_in_cooldown(bus_a.events()), "cooldown holds in-process");
+
+        // Engine B: resumed 60 s later — the cooldown still holds
+        // (the 600 s policy outlives the reboot).
+        let mut b = Orchestrator::new();
+        b.join = JoinState::joined("mesh-home");
+        b.resume_dispatch(&root).expect("resume");
+        let mut bus_b = EventBus::new();
+        b.step(
+            &catalog,
+            &arms,
+            &scope(),
+            &retry,
+            &cfg,
+            T0 + 60,
+            &io,
+            &mut bus_b,
+        )
+        .expect("epoch B");
+        assert!(
+            ssh_in_cooldown(bus_b.events()),
+            "resumed engine still holds the cooldown"
+        );
         std::fs::remove_dir_all(&root).ok();
     }
 }

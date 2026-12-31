@@ -12,6 +12,8 @@
 
 use std::collections::{HashMap, HashSet};
 
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
 use crate::catalog::{Catalog, ParamType, RiskTier};
 
 /// Risk tier assumed for anything not explicitly declared. Stricter than
@@ -78,8 +80,11 @@ impl Default for RetryPolicy {
 }
 
 /// Mutable dispatch bookkeeping. Keyed per action; windows reset by the
-/// injected clock, never by wall time.
-#[derive(Debug, Clone, Default)]
+/// injected clock, never by wall time. Serde-typed (§8.8): the enforcement
+/// bookkeeping — daily budgets, rate windows, parent-gating successes,
+/// retry cooldowns — is durable across restarts, so a reboot never
+/// resets a budget or short-circuits a cooldown on a buttonless device.
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct DispatchState {
     /// action_id -> (window_start_epoch_s, count_in_window)
     pub rate_windows: HashMap<String, (u64, u32)>,
@@ -94,6 +99,54 @@ pub struct DispatchState {
     /// (action_id, target) -> (succeeded, epoch_s of last outcome).
     /// Drives retry-cooldown checks; written via note_success/note_failure.
     pub attempts: HashMap<(String, String), (bool, u64)>,
+}
+
+/// Serialization (§8.8 durability): JSON object keys must be strings, so
+/// the `(action, target)`-keyed attempt/cooldown book rides the wire as a
+/// list of 4-tuples; every other book is a string-keyed map and rides
+/// natively. The shape is part of `DISPATCH_STATE_VERSION`.
+impl Serialize for DispatchState {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut st = serializer.serialize_struct("DispatchState", 4)?;
+        st.serialize_field("rate_windows", &self.rate_windows)?;
+        st.serialize_field("daily_counts", &self.daily_counts)?;
+        st.serialize_field("parent_success", &self.parent_success)?;
+        let attempts: Vec<(&str, &str, bool, u64)> = self
+            .attempts
+            .iter()
+            .map(|((a, t), (ok, epoch))| (a.as_str(), t.as_str(), *ok, *epoch))
+            .collect();
+        st.serialize_field("attempts", &attempts)?;
+        st.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for DispatchState {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Doc {
+            #[serde(default)]
+            rate_windows: HashMap<String, (u64, u32)>,
+            #[serde(default)]
+            daily_counts: HashMap<String, (u64, u32)>,
+            #[serde(default)]
+            parent_success: HashMap<String, HashSet<String>>,
+            #[serde(default)]
+            attempts: Vec<(String, String, bool, u64)>,
+        }
+        let doc = Doc::deserialize(deserializer)?;
+        Ok(DispatchState {
+            rate_windows: doc.rate_windows,
+            daily_counts: doc.daily_counts,
+            parent_success: doc.parent_success,
+            attempts: doc
+                .attempts
+                .into_iter()
+                .map(|(a, t, ok, epoch)| ((a, t), (ok, epoch)))
+                .collect(),
+        })
+    }
 }
 
 impl DispatchState {
@@ -859,5 +912,54 @@ mod tests {
             100,
         );
         assert!(later.is_allowed());
+    }
+
+    /// The enforcement bookkeeping is serde-typed (§8.8 durability): a
+    /// full state — rate windows, daily counts, per-target parent gating
+    /// successes, and the (action, target) tuple-keyed attempt/cooldown
+    /// map — round-trips through JSON with every decision unchanged.
+    #[test]
+    fn dispatch_state_round_trips_through_json() {
+        let mut state = DispatchState::default();
+        state.note_success("attack.identify_services", "10.0.0.5", NOW);
+        state.note_success("attack.identify_services", "", NOW);
+        state.note_failure("attack.bruteforce_ssh", "10.0.0.5", NOW);
+        // Consume one rate/daily slot through the real gate so the
+        // counters are non-trivial in the round-trip.
+        let catalog = catalog_with(brute_spec());
+        let allowed = check(
+            &catalog,
+            &armed(),
+            &ScopePolicy::default(),
+            &no_retry(),
+            &mut state,
+            req(json!({"host": "10.0.0.5", "port": 22, "wordlist": "small"})),
+            NOW,
+            10,
+            100,
+        );
+        assert!(allowed.is_allowed());
+
+        let json_str = serde_json::to_string(&state).expect("serialize");
+        let loaded: DispatchState = serde_json::from_str(&json_str).expect("deserialize");
+        assert_eq!(loaded, state, "every book survives the round-trip");
+
+        // The reloaded state enforces identically: the cooldown still
+        // holds the failed target, the parent success still unlocks the
+        // gate for the identified host.
+        let mut state2 = loaded;
+        let denied = check(
+            &catalog,
+            &armed(),
+            &ScopePolicy::default(),
+            &RetryPolicy::default(),
+            &mut state2,
+            req(json!({"host": "10.0.0.5", "port": 22, "wordlist": "small"})),
+            NOW + 599,
+            10,
+            100,
+        );
+        assert!(!denied.is_allowed());
+        assert!(format!("{denied:?}").contains("cooldown"));
     }
 }

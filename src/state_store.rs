@@ -23,6 +23,11 @@ use crate::manifest::ManifestStore;
 /// changes; loaders reject anything they don't know (§8.8 "versioned").
 pub const ENGINE_STATE_VERSION: u32 = 1;
 
+/// Schema version of `state/dispatch_state.json` (dispatch enforcement
+/// bookkeeping). Bump on incompatible changes; loaders reject anything
+/// they don't know (§8.8 "versioned").
+pub const DISPATCH_STATE_VERSION: u32 = 1;
+
 /// Default audit ring capacity (lines kept; oldest evicted).
 pub const DEFAULT_AUDIT_CAP: usize = 10_000;
 
@@ -242,6 +247,64 @@ impl StateStore {
             ));
         }
         Ok(Some(state))
+    }
+
+    /// §8.8 `state/dispatch_state.json`: the versioned dispatch
+    /// enforcement bookkeeping (rate windows, daily counts, per-target
+    /// parent-gating successes, retry cooldowns). Durable across
+    /// restarts: a reboot never resets a daily budget or short-circuits
+    /// a cooldown on a buttonless device.
+    pub fn dispatch_state_path(&self) -> PathBuf {
+        self.root.join("state").join("dispatch_state.json")
+    }
+
+    /// Persist the dispatch enforcement bookkeeping under the §8.8 root
+    /// (versioned wrapper: `{"version": N, "state": {...}}`).
+    pub fn save_dispatch_state(
+        &self,
+        state: &crate::dispatch::DispatchState,
+    ) -> Result<(), String> {
+        let path = self.dispatch_state_path();
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("state dir: {e}"))?;
+        }
+        let doc = serde_json::json!({
+            "version": DISPATCH_STATE_VERSION,
+            "state": state,
+        });
+        let json = serde_json::to_string_pretty(&doc)
+            .map_err(|e| format!("dispatch state serialize: {e}"))?;
+        std::fs::write(&path, json + "\n").map_err(|e| format!("dispatch state write: {e}"))
+    }
+
+    /// Load the dispatch enforcement bookkeeping. `Ok(None)` = first boot
+    /// (no file → empty state, every gate at its baseline); `Err` =
+    /// corrupt JSON or unknown schema version — fail closed, never guess
+    /// (§8.8 versioned).
+    pub fn load_dispatch_state(&self) -> Result<Option<crate::dispatch::DispatchState>, String> {
+        let path = self.dispatch_state_path();
+        if !path.exists() {
+            return Ok(None);
+        }
+        let raw =
+            std::fs::read_to_string(&path).map_err(|e| format!("dispatch state read: {e}"))?;
+        let doc: serde_json::Value =
+            serde_json::from_str(&raw).map_err(|e| format!("dispatch state parse: {e}"))?;
+        let version = doc
+            .get("version")
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| "dispatch state missing version".to_string())?;
+        if version != u64::from(DISPATCH_STATE_VERSION) {
+            return Err(format!(
+                "unsupported dispatch state version {version} (expected {DISPATCH_STATE_VERSION})"
+            ));
+        }
+        let inner = doc
+            .get("state")
+            .ok_or_else(|| "dispatch state missing state".to_string())?;
+        serde_json::from_value(inner.clone())
+            .map_err(|e| format!("dispatch state parse: {e}"))
+            .map(Some)
     }
 
     /// §8.8 `bandit/`: L1 learning state (per-target Thompson proxy +
@@ -469,6 +532,50 @@ mod tests {
         store.save_pet_state(&future).expect("save");
         let err = store.load_pet_state().expect_err("unknown version");
         assert!(err.contains("unsupported pet state version"), "{err}");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// §8.8 durability of the dispatch enforcement bookkeeping: the
+    /// versioned `state/dispatch_state.json` round-trips every book
+    /// (rate windows, daily counts, parent gating, cooldowns), first boot
+    /// is clean, and corrupt/unknown-version files fail closed — a reboot
+    /// never resets a daily budget or short-circuits a cooldown.
+    #[test]
+    fn dispatch_state_roundtrip_and_fail_closed() {
+        let root = temp_root("dispatch-state");
+        let store = StateStore::new(&root);
+        assert_eq!(
+            store.dispatch_state_path(),
+            root.join("state").join("dispatch_state.json")
+        );
+        // First boot: no state, no crash.
+        assert_eq!(store.load_dispatch_state().expect("first boot"), None);
+        let mut state = crate::dispatch::DispatchState::default();
+        let now = 1_700_000_000;
+        state.note_success("attack.identify_services", "10.0.0.5", now);
+        state.note_success("attack.identify_services", "", now);
+        state.note_failure("attack.bruteforce_ssh", "10.0.0.5", now);
+        store.save_dispatch_state(&state).expect("save");
+        assert_eq!(
+            store.load_dispatch_state().expect("load").as_ref(),
+            Some(&state),
+            "every book survives the §8.8 round-trip"
+        );
+        // Corrupt JSON fails closed.
+        std::fs::write(store.dispatch_state_path(), "{not json").expect("corrupt");
+        assert!(store.load_dispatch_state().is_err());
+        // Unknown schema version fails closed (§8.8 "versioned").
+        let future = serde_json::json!({
+            "version": DISPATCH_STATE_VERSION + 99,
+            "state": state,
+        });
+        std::fs::write(
+            store.dispatch_state_path(),
+            serde_json::to_string_pretty(&future).expect("future doc"),
+        )
+        .expect("write");
+        let err = store.load_dispatch_state().expect_err("unknown version");
+        assert!(err.contains("unsupported dispatch state version"), "{err}");
         std::fs::remove_dir_all(&root).ok();
     }
 
