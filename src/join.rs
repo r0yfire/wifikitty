@@ -22,7 +22,7 @@
 //!
 //! Secrets hygiene (§8.6): provisioning tracks *which* SSIDs have saved
 //! credentials — never the credentials themselves on events or state; the
-//! credential store lands with the M5 provisioning portal.
+//! credential store is [`crate::provision`]'s owner-only book (M5).
 
 use std::collections::BTreeMap;
 use std::fmt;

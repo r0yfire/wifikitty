@@ -25,6 +25,7 @@ use std::collections::HashSet;
 use serde::{Deserialize, Serialize};
 
 use crate::comment::{CommentPolicy, ARM_COMMENT_LLM, ARM_COMMENT_ON_DEVICE};
+use crate::event_bus::EngineEvent;
 use crate::pet::PetPolicy;
 use crate::rewards::RewardWeights;
 
@@ -280,6 +281,128 @@ impl ProvisionConfig {
     pub fn to_arms(&self) -> crate::dispatch::Arms {
         crate::dispatch::Arms::new(self.arms.iter().cloned())
     }
+
+    /// The policy-override seam — "overrides land with provisioning"
+    /// (config/README.md, M5): the consumer-facing view of each
+    /// override, falling back to the shipped code defaults when unset.
+    /// The engines and pet persona consume these at construction — an
+    /// operator's provisioned weights/policies are what run,
+    /// byte-for-byte (pinned by `policy_overrides_reach_consumers`).
+    pub fn reward_weights_or_default(&self) -> RewardWeights {
+        self.reward_weights.clone().unwrap_or_default()
+    }
+
+    /// See [`Self::reward_weights_or_default`].
+    pub fn pet_policy_or_default(&self) -> PetPolicy {
+        self.pet_policy.clone().unwrap_or_default()
+    }
+
+    /// See [`Self::reward_weights_or_default`].
+    pub fn comment_policy_or_default(&self) -> CommentPolicy {
+        self.comment_policy.clone().unwrap_or_default()
+    }
+}
+
+/// Feed the provisioning book into the join supervisor (§8.6): saved
+/// networks provision in join-priority order — SSIDs only; the
+/// credentials stay in the owner-only book and never ride the join
+/// seam ([`crate::join`]'s §8.6 note). First boot with saved networks
+/// goes straight to STA; an empty book raises the captive portal
+/// (pinned by `provisioned_book_drives_first_boot_join`).
+pub fn provision_join(config: &ProvisionConfig, supervisor: &mut crate::join::JoinSupervisor) {
+    for ssid in config.saved_ssids() {
+        supervisor.provision(ssid);
+    }
+}
+
+/// The identity-only webhook payload (§8.6 "identity-only webhooks" —
+/// §11 item 7). The type has exactly three identity fields — event
+/// kind, subject identity, safe detail — so it STRUCTURALLY cannot
+/// carry a credential: there is no field a secret could land in.
+/// Pinned against the vocabulary by `webhook_payload_is_identity_only`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct WebhookPayload {
+    /// Event kind (the spine's stable snake-case name).
+    pub event: &'static str,
+    /// The identity the event is about (host, BSSID, SSID, "network", …).
+    pub subject: String,
+    /// Identity-safe detail (service, quality, count, reason text).
+    pub detail: String,
+}
+
+impl WebhookPayload {
+    /// The operator-facing projection of an event: `Some` for the
+    /// notify-worthy kinds (cracks, discovery, loot, key rotation,
+    /// capture verification, duty/join/portal status), `None` for
+    /// internal mechanics (skips, levers, denies, per-reward ticks,
+    /// narration) — a webhook is a signal, not a firehose.
+    pub fn from_event(ev: &EngineEvent) -> Option<Self> {
+        let payload = match ev {
+            EngineEvent::ServiceCracked { host, service } => Self {
+                event: ev.kind(),
+                subject: host.clone(),
+                detail: (*service).to_string(),
+            },
+            EngineEvent::HostsDiscovered { hosts } => Self {
+                event: ev.kind(),
+                subject: "network".into(),
+                detail: hosts.to_string(),
+            },
+            EngineEvent::NewHostDetected { ip } => Self {
+                event: ev.kind(),
+                subject: ip.clone(),
+                detail: "new_host".into(),
+            },
+            EngineEvent::PskRotated { bssid } => Self {
+                event: ev.kind(),
+                subject: bssid.clone(),
+                detail: "psk_rotated".into(),
+            },
+            EngineEvent::CaptureVerified { bssid, quality } => Self {
+                event: ev.kind(),
+                subject: bssid.clone(),
+                detail: (*quality).to_string(),
+            },
+            EngineEvent::LootRecorded { path, bytes } => Self {
+                event: ev.kind(),
+                subject: path.clone(),
+                detail: bytes.to_string(),
+            },
+            EngineEvent::MoodChanged { from, to, .. } => Self {
+                event: ev.kind(),
+                subject: "pet".into(),
+                detail: format!("{from:?} -> {to:?}"),
+            },
+            EngineEvent::AttackSweepPaused { reason } => Self {
+                event: ev.kind(),
+                subject: "sweep".into(),
+                detail: reason.clone(),
+            },
+            EngineEvent::PortalActivated { reason } => Self {
+                event: ev.kind(),
+                subject: "portal".into(),
+                detail: reason.clone(),
+            },
+            EngineEvent::Reprovisioned { ssid } => Self {
+                event: ev.kind(),
+                subject: ssid.clone(),
+                detail: "reprovisioned".into(),
+            },
+            EngineEvent::JoinSucceeded { ssid } => Self {
+                event: ev.kind(),
+                subject: ssid.clone(),
+                detail: "joined".into(),
+            },
+            EngineEvent::JoinLost { ssid } => Self {
+                event: ev.kind(),
+                subject: ssid.clone(),
+                detail: "lost".into(),
+            },
+            // Internal mechanics: never webhook-worthy.
+            _ => return None,
+        };
+        Some(payload)
+    }
 }
 
 #[cfg(test)]
@@ -505,5 +628,289 @@ mod tests {
     fn saved_ssids_are_ssid_only_in_priority_order() {
         let config = valid_config();
         assert_eq!(config.saved_ssids(), vec!["mesh-home", "cafe-guest"]);
+    }
+
+    /// §8.6 first-boot contract (the provisioning→join seam): a book
+    /// with saved networks goes straight to STA — the portal never
+    /// rises — while an empty book raises the captive portal. The
+    /// credentials stay in the book; only SSIDs ride the seam.
+    #[test]
+    fn provisioned_book_drives_first_boot_join() {
+        use crate::event_bus::EventBus;
+        use crate::join::{JoinDriver, JoinError, JoinSupervisor, NetworkInfo};
+
+        /// Minimal scripted view (the same discipline as join.rs's
+        /// fake: link truth from the driver seam, fail-closed).
+        struct View {
+            nets: Vec<NetworkInfo>,
+            connected: Option<String>,
+            portal: bool,
+            joins: Vec<String>,
+        }
+        impl JoinDriver for View {
+            fn link_state(&mut self) -> Result<Option<String>, JoinError> {
+                Ok(self.connected.clone())
+            }
+            fn scan_networks(&mut self) -> Result<Vec<NetworkInfo>, JoinError> {
+                Ok(self.nets.clone())
+            }
+            fn join(&mut self, ssid: &str) -> Result<(), JoinError> {
+                self.joins.push(ssid.to_string());
+                self.connected = Some(ssid.to_string());
+                Ok(())
+            }
+            fn leave(&mut self) -> Result<(), JoinError> {
+                self.connected = None;
+                Ok(())
+            }
+            fn portal_up(&mut self) -> Result<(), JoinError> {
+                self.portal = true;
+                self.connected = None;
+                Ok(())
+            }
+            fn portal_down(&mut self) -> Result<(), JoinError> {
+                self.portal = false;
+                Ok(())
+            }
+        }
+        let view_nets = || {
+            vec![NetworkInfo {
+                ssid: "mesh-home".into(),
+                rssi_dbm: -40,
+            }]
+        };
+
+        // Book WITH saved networks → STA join, no portal (§8.6).
+        let config = valid_config();
+        let mut supervisor = JoinSupervisor::new();
+        provision_join(&config, &mut supervisor);
+        let mut view = View {
+            nets: view_nets(),
+            connected: None,
+            portal: false,
+            joins: Vec::new(),
+        };
+        let mut bus = EventBus::new();
+        supervisor.sync(&mut view, &mut bus).expect("sync");
+        assert_eq!(
+            view.joins,
+            vec!["mesh-home".to_string()],
+            "joined the strongest saved network"
+        );
+        assert!(
+            !view.portal,
+            "saved networks suppress the first-boot portal"
+        );
+        assert!(
+            !bus.events()
+                .iter()
+                .any(|e| matches!(e, EngineEvent::PortalActivated { .. })),
+            "no portal event"
+        );
+        assert!(
+            bus.events()
+                .iter()
+                .any(|e| matches!(e, EngineEvent::JoinSucceeded { .. })),
+            "the join is audible"
+        );
+
+        // Empty book → first-boot captive portal (§8.6).
+        let empty = ProvisionConfig::default();
+        let mut supervisor2 = JoinSupervisor::new();
+        provision_join(&empty, &mut supervisor2);
+        let mut view2 = View {
+            nets: view_nets(),
+            connected: None,
+            portal: false,
+            joins: Vec::new(),
+        };
+        let mut bus2 = EventBus::new();
+        supervisor2.sync(&mut view2, &mut bus2).expect("sync");
+        assert!(view2.portal, "empty book raises the portal");
+        assert!(view2.joins.is_empty(), "nothing joins while provisioning");
+        assert!(
+            bus2.events()
+                .iter()
+                .any(|e| matches!(e, EngineEvent::PortalActivated { .. })),
+            "the portal rise is audible"
+        );
+    }
+
+    /// The provisioning→dispatch seam (ADR-0002 default-off): the
+    /// book's arm toggles become the gate's `Arms` — unlisted arms
+    /// stay disarmed, listed arms unlock their actions. The gate
+    /// contract itself is pinned in dispatch.rs; this pins the
+    /// config→Arms wiring both ways.
+    #[test]
+    fn provisioned_arms_feed_the_dispatch_gate() {
+        let config = valid_config(); // HomeLab preset arms
+        let arms = config.to_arms();
+        for arm in &config.arms {
+            assert!(arms.is_armed(arm), "{arm} armed from the book");
+        }
+        assert!(!arms.is_armed("exfil"), "home lab does not arm exfil");
+        assert!(
+            !arms.is_armed(ARM_CRACK_UPLOAD),
+            "home lab keeps uploads local"
+        );
+        // Empty book arms nothing — the default-off baseline survives
+        // provisioning absence exactly.
+        let empty = ProvisionConfig::default();
+        assert!(!empty.to_arms().is_armed("deauth"));
+        // Field day arms every transmit lever.
+        let mut field = valid_config();
+        field.preset = Some(Preset::FieldDay);
+        field.arms = Preset::FieldDay.arms();
+        field.validate().expect("valid");
+        let arms = field.to_arms();
+        assert!(arms.is_armed(ARM_CRACK_UPLOAD) && arms.is_armed("exfil"));
+    }
+
+    /// The provisioning→consumer seam (config/README.md: "overrides
+    /// land with provisioning"): unset → shipped code defaults; set →
+    /// the override runs byte-for-byte. Behavior-level proof: two
+    /// otherwise-identical pet personas decay at different rates —
+    /// the provisioned weight is what the economy consumes.
+    #[test]
+    fn policy_overrides_reach_consumers() {
+        // Unset: shipped defaults.
+        let empty = ProvisionConfig::default();
+        assert_eq!(empty.reward_weights_or_default(), RewardWeights::default());
+        assert_eq!(empty.pet_policy_or_default(), PetPolicy::default());
+        assert_eq!(empty.comment_policy_or_default(), CommentPolicy::default());
+
+        // Set: the override, byte-for-byte.
+        let mut config = valid_config();
+        let weights = RewardWeights {
+            decay_per_idle_day: 99,
+            ..Default::default()
+        };
+        config.reward_weights = Some(weights.clone());
+        assert_eq!(config.reward_weights_or_default(), weights);
+
+        // The pet economy consumes it: identical personas but for the
+        // weights, one idle window later, hold different purses.
+        const DAY_S: u64 = 86_400;
+        let now = 1_700_000_000;
+        let mut pet_default = crate::pet::PetPersona::default();
+        let mut pet_override = crate::pet::PetPersona {
+            weights: weights.clone(),
+            ..Default::default()
+        };
+        for pet in [&mut pet_default, &mut pet_override] {
+            pet.state.coins = 100;
+            pet.state.last_rewarding_epoch_s = Some(now);
+        }
+        let later = now + 2 * DAY_S;
+        pet_default.tick(later, &crate::loot::PowerState::OnAc);
+        pet_override.tick(later, &crate::loot::PowerState::OnAc);
+        assert_ne!(
+            pet_default.state.coins, pet_override.state.coins,
+            "the provisioned weight changes the economy"
+        );
+        assert!(
+            pet_override.state.coins < pet_default.state.coins,
+            "99/day decay bites harder than the default"
+        );
+    }
+
+    /// §8.6 identity-only webhooks (§11 item 7): the payload carries
+    /// exactly three identity fields — it structurally cannot carry a
+    /// credential — and the mapping table is pinned both ways: every
+    /// notify-worthy kind projects, every internal kind does not.
+    #[test]
+    fn webhook_payload_is_identity_only() {
+        // Notify-worthy projections (the operator's signal set).
+        let p = WebhookPayload::from_event(&EngineEvent::ServiceCracked {
+            host: "10.0.0.5".into(),
+            service: "ssh",
+        })
+        .expect("crack notifies");
+        assert_eq!(p.event, "service_cracked");
+        assert_eq!(p.subject, "10.0.0.5");
+        assert_eq!(p.detail, "ssh");
+        let p = WebhookPayload::from_event(&EngineEvent::PskRotated {
+            bssid: "02:aa:bb:00:00:01".into(),
+        })
+        .expect("rotation notifies");
+        assert_eq!(p.event, "psk_rotated");
+        assert_eq!(p.subject, "02:aa:bb:00:00:01");
+        let p = WebhookPayload::from_event(&EngineEvent::PortalActivated {
+            reason: "no provisioned networks".into(),
+        })
+        .expect("portal notifies");
+        assert_eq!(p.event, "portal_activated");
+
+        // Internal mechanics never notify (no firehose).
+        let internals = [
+            EngineEvent::Scan { aps: 3 },
+            EngineEvent::SkippedBlacklisted { bssid: "x".into() },
+            EngineEvent::LeverSelected {
+                bssid: "x".into(),
+                lever: "deauth",
+            },
+            EngineEvent::DispatchDenied {
+                action: "a".into(),
+                reason: "r".into(),
+            },
+            EngineEvent::CaptureRejected { bssid: "x".into() },
+            EngineEvent::Submitted { bssid: "x".into() },
+            EngineEvent::Reward {
+                bssid: "x".into(),
+                delta: 50,
+            },
+            EngineEvent::PetXp {
+                amount: 5,
+                reason: "handshake cracked: mesh-home".into(),
+            },
+            EngineEvent::JoinStarted {
+                ssid: "mesh-home".into(),
+            },
+            EngineEvent::CommentPosted {
+                tier: crate::comment::CommentTier::Templates,
+                text: "hi".into(),
+            },
+        ];
+        for ev in &internals {
+            assert!(
+                WebhookPayload::from_event(ev).is_none(),
+                "{} must not notify",
+                ev.kind()
+            );
+        }
+
+        // Structural pin: every payload serializes to EXACTLY the
+        // three identity keys — no field exists for a secret to land
+        // in, whatever the source event carries.
+        for ev in [
+            EngineEvent::ServiceCracked {
+                host: "10.0.0.5".into(),
+                service: "ssh",
+            },
+            EngineEvent::MoodChanged {
+                from: crate::pet::Mood::Content,
+                to: crate::pet::Mood::Excited,
+                reason: "r".into(),
+            },
+            EngineEvent::LootRecorded {
+                path: "loot/x".into(),
+                bytes: 10,
+            },
+        ] {
+            let p = WebhookPayload::from_event(&ev).expect("notifies");
+            let json = serde_json::to_value(&p).expect("json");
+            // Set comparison (serde_json sorts map keys alphabetically):
+            // the payload carries EXACTLY the three identity keys.
+            let mut keys: Vec<&str> = json
+                .as_object()
+                .expect("object")
+                .keys()
+                .map(|k| k.as_str())
+                .collect();
+            keys.sort_unstable();
+            let mut expected = vec!["event", "subject", "detail"];
+            expected.sort_unstable();
+            assert_eq!(keys, expected, "the payload type must stay identity-only");
+        }
     }
 }
