@@ -68,6 +68,34 @@ else
   if [ "$a" = "$b" ]; then ok "user-data: sha256 matches repo userdata.yaml ($a)"; else bad "user-data: sha256 MISMATCH (card=$a repo=$b)"; fi
 fi
 
+# 3b) provenance — reject post-write drift of boot-critical files. The
+#     record is written by fix_bootfs.sh (single writer); added 2027-01-02
+#     after a hand-edited cmdline.txt (old card's root=PARTUUID substituted
+#     for the image's, `resize` token dropped, zero FAT timestamp) slipped
+#     past the token-prefix gate and would have kernel-panicked the next
+#     boot. Absent record = card predates the guard: note, not fail.
+PROV="$B/WIKIFITY-PROVENANCE"
+if [ ! -f "$PROV" ]; then
+  note "WIKIFITY-PROVENANCE: absent (card predates the guard — run fix_bootfs.sh to record it)"
+else
+  n=0
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    case "$line" in \#*) continue ;; esac
+    h=${line%% *}
+    p=${line##* }
+    base=${p:t}
+    n=$((n+1))
+    if [ ! -f "$B/$base" ]; then
+      bad "provenance: recorded file $base missing"
+    else
+      a=$(shasum -a 256 "$B/$base" | awk '{print $1}')
+      if [ "$a" = "$h" ]; then ok "provenance: $base intact ($h)"; else bad "provenance: $base DRIFTED since fix_bootfs wrote it (recorded=$h now=$a) — re-run fix_bootfs.sh (single writer)"; fi
+    fi
+  done < "$PROV"
+  if [ "$n" -ge 3 ]; then ok "provenance: $n files verified against the writer's record"; else bad "provenance: only $n entries recorded (want >=3)"; fi
+fi
+
 # 4) meta-data — present with the local datasource.
 if [ -f "$B/meta-data" ] && grep -q 'instance_id' "$B/meta-data"; then
   ok "meta-data: present (instance_id set)"

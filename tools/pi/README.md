@@ -162,6 +162,25 @@ networking) is not a reason to pull power. An interrupted first boot
 leaves no provision stamp and no diag — i.e. no evidence, which is the
 one state we now refuse to boot into.
 
+**Provenance guard (added 2027-01-02):** the gate's second real catch
+came from inspection, not luck. The card that had *successfully*
+provisioned — stamp + black-box diag on the FAT, device side proven
+healthy by its own testimony (`dwc2 ... bound driver g_ether`,
+`g_ether ready`, `usb0 ... 02:00:00:00:00:02 <NO-CARRIER,...,UP>` =
+gadget bound and waiting for a host that never came) — was later found
+with its `cmdline.txt` hand-edited: the *old* card's
+`root=PARTUUID=fbbc1268-02` substituted for the image's
+`9c0f42e6-02` (verified against the pinned image's own cmdline), the
+image's `resize` token dropped, zero (1980) FAT timestamp — an ad-hoc
+edit from an earlier cycle that the token-prefix gate could not see
+(the `root=PARTUUID=` prefix was still present). Left alone, the next
+boot would have kernel-panicked on an unmountable root. Fixes:
+`fix_bootfs.sh` now records `WIKIFITY-PROVENANCE` (sha256 of
+cmdline/config/user-data *as written*); `verify_bootfs.sh` rejects any
+post-write drift of those files. Rule, restated and now mechanical:
+boot files are never hand-edited — every change goes through the single
+writer, and the gate proves the card still matches what it wrote.
+
 ## Status (2026-12-31)
 
 The acceptance SD was provisioned (trixie armhf, cloud-init user `pi`).

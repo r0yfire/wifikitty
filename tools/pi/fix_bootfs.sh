@@ -65,6 +65,20 @@ for tok in 'dtparam=spi=on' 'dtparam=i2c_arm=on'; do
     echo "config.txt: appended $tok (E-ink HAT)"
   fi
 done
+# 2e) provenance record: sha256 of every boot-critical file AS WRITTEN by
+# this single writer. verify_bootfs.sh rejects post-write drift of these
+# files — added 2027-01-02 after the hand-edited-cmdline incident (old
+# card's root=PARTUUID substituted for the image's, image's `resize`
+# token dropped, zero FAT timestamp) which the token-prefix gate could
+# not see. Idempotent: rewritten on every run.
+{
+  echo "# wifikitty bootfs provenance — written by fix_bootfs.sh (single writer)"
+  echo "# $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  for f in cmdline.txt config.txt user-data; do
+    shasum -a 256 "$B/$f"
+  done
+} > "$B/WIKIFITY-PROVENANCE"
+echo "provenance: WIKIFITY-PROVENANCE recorded ($(grep -c . "$B/WIKIFITY-PROVENANCE" | tr -d ' ') nonblank lines)"
 # 3) verify everything
 echo "== after: dwc2 lines"; grep -n "dwc2" "$B/config.txt"
 echo "== after: cmdline"; cat "$B/cmdline.txt"
