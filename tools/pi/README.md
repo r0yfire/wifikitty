@@ -105,6 +105,15 @@ level, not just the network layer). Discriminators, in order:
   `fix_bootfs.sh`) — the hardened provisioning rebuilds the device from
   a bare image (proven 2026-12-31). Needs the owner's interactive
   Terminal (`sudo dd`).
+- **Known-good image cross-check** (owner, 2027-01-02): the pwnagotchi
+  image "works well with the USB gadget" on this exact Zero W hardware —
+  it enumerates and brings up its gadget link out of the box. Raw reflash
+  only (`WFK_PI_IMG=<pwnagotchi.img.xz> zsh tools/pi/do_flash.sh`, *no*
+  `fix_bootfs.sh` — it is not cloud-init based, so the gate's user-data
+  check does not apply). Use as a discriminator: pwnagotchi enumerates
+  but ours doesn't → our card/config is the suspect; neither enumerates
+  → hardware/cable/port. (Our stack already borrows pwnagotchi's
+  `/etc/modprobe.d/g_ether.conf` trick — see fix_bootfs 2b.)
 - **Definitive diagnosis without USB**: the GPIO serial console
   (`console=serial0,115200` is already in cmdline.txt) + a 3.3 V USB-TTL
   adapter shows boot/panic/gadget-binding directly.
